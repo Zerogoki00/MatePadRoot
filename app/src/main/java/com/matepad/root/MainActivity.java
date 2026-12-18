@@ -91,7 +91,8 @@ public class MainActivity extends Activity implements IReporter {
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
-        MenuItem settings = menu.add(Menu.NONE, MENU_SETTINGS, Menu.NONE, "Settings");
+        MenuItem settings = menu.add(Menu.NONE, MENU_SETTINGS, Menu.NONE,
+                getString(R.string.settings));
         settings.setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
         return true;
     }
@@ -119,7 +120,7 @@ public class MainActivity extends Activity implements IReporter {
         layout.setPadding(pad, dp(8), pad, 0);
 
         CheckBox autoSoftReboot = new CheckBox(this);
-        autoSoftReboot.setText("Auto soft reboot in KernelSU");
+        autoSoftReboot.setText(R.string.auto_soft_reboot);
         autoSoftReboot.setChecked(checked);
         autoSoftReboot.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.edit().putBoolean(KEY_AUTO_SOFT_REBOOT, isChecked).apply();
@@ -128,7 +129,7 @@ public class MainActivity extends Activity implements IReporter {
         });
 
         TextView summary = new TextView(this);
-        summary.setText("After a successful root, sets KernelSU Manager's soft_reboot preference and triggers a KernelSU soft restart (userspace reboot); KernelSU Manager reopens afterward. Module changes also use soft restart.");
+        summary.setText(R.string.auto_soft_reboot_summary);
         summary.setTextSize(13);
         summary.setPadding(0, dp(4), 0, 0);
 
@@ -136,9 +137,9 @@ public class MainActivity extends Activity implements IReporter {
         layout.addView(summary);
 
         new AlertDialog.Builder(this)
-                .setTitle("MatePadRoot settings")
+                .setTitle(R.string.settings_title)
                 .setView(layout)
-                .setPositiveButton("Close", null)
+                .setPositiveButton(R.string.close, null)
                 .show();
     }
 
@@ -150,11 +151,12 @@ public class MainActivity extends Activity implements IReporter {
                 if (rc == 10) {
                     report("[*] KernelSU soft reboot triggered; waiting for userspace restart\n");
                     mMain.post(() -> Toast.makeText(this,
-                            "MatePadRoot: SUCCESS - soft rebooting KernelSU",
+                            getString(R.string.toast_success_soft_reboot),
                             Toast.LENGTH_LONG).show());
                 } else {
                     mMain.post(() -> {
-                        Toast.makeText(this, "MatePadRoot: SUCCESS", Toast.LENGTH_LONG).show();
+                        Toast.makeText(this, getString(R.string.toast_success),
+                                Toast.LENGTH_LONG).show();
                         openKernelSU();
                     });
                 }
@@ -162,7 +164,9 @@ public class MainActivity extends Activity implements IReporter {
                 String msg = rc == 2 ? "MatePadRoot: Error - setup failed"
                         : "MatePadRoot: Error - failed to patch files";
                 report("\n" + msg + "\n");
-                mMain.post(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
+                int toastRes = rc == 2 ? R.string.toast_error_setup : R.string.toast_error_patch;
+                mMain.post(() -> Toast.makeText(this, getString(toastRes),
+                        Toast.LENGTH_LONG).show());
             }
         } catch (Exception e) {
             Log.e(TAG, "exploit exception", e);
@@ -195,6 +199,6 @@ public class MainActivity extends Activity implements IReporter {
             }
         }
         report("[!] KernelSU Manager (" + KERNELSU_PACKAGE + ") is not installed\n");
-        Toast.makeText(this, "KernelSU Manager is not installed", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, R.string.toast_ksu_not_installed, Toast.LENGTH_LONG).show();
     }
 }

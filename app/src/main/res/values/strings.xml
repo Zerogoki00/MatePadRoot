@@ -1,4 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MatePadRoot</string>
+    <string name="run_button">Run MatePadRoot</string>
+    <string name="settings">Settings</string>
+    <string name="settings_title">MatePadRoot settings</string>
+    <string name="auto_soft_reboot">Auto soft reboot in KernelSU</string>
+    <string name="auto_soft_reboot_summary">After a successful root, sets KernelSU Manager\'s soft_reboot preference and triggers a KernelSU soft restart (userspace reboot); KernelSU Manager reopens afterward. Module changes also use soft restart.</string>
+    <string name="close">Close</string>
+    <string name="toast_success">MatePadRoot: SUCCESS</string>
+    <string name="toast_success_soft_reboot">MatePadRoot: SUCCESS - soft rebooting KernelSU</string>
+    <string name="toast_error_setup">MatePadRoot: Error - setup failed</string>
+    <string name="toast_error_patch">MatePadRoot: Error - failed to patch files</string>
+    <string name="toast_ksu_not_installed">KernelSU Manager is not installed</string>
 </resources>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MatePadRoot</string>
+    <string name="run_button">Запустить MatePadRoot</string>
+    <string name="settings">Настройки</string>
+    <string name="settings_title">Настройки MatePadRoot</string>
+    <string name="auto_soft_reboot">Автоматический мягкий перезапуск в KernelSU</string>
+    <string name="auto_soft_reboot_summary">После успешного получения root задаёт параметр soft_reboot в KernelSU Manager и запускает мягкий перезапуск пользовательского пространства KernelSU; после него KernelSU Manager открывается автоматически. Изменения модулей также используют мягкий перезапуск.</string>
+    <string name="close">Закрыть</string>
+    <string name="toast_success">MatePadRoot: УСПЕХ</string>
+    <string name="toast_success_soft_reboot">MatePadRoot: УСПЕХ — мягкий перезапуск KernelSU</string>
+    <string name="toast_error_setup">MatePadRoot: Ошибка — не удалось выполнить настройку</string>
+    <string name="toast_error_patch">MatePadRoot: Ошибка — не удалось пропатчить файлы</string>
+    <string name="toast_ksu_not_installed">KernelSU Manager не установлен</string>
+</resources>
