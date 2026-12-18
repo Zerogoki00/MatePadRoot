@@ -91,19 +91,18 @@ init-domain child loaded `kernelsu` automatically:
 ### Userspace deployment
 
 KernelSU's official Manager is installed separately. On each successful
-MatePadRoot run the native helper deploys the userspace layout automatically:
+MatePadRoot run, the native exploit deploys the userspace layout automatically:
 app-embedded `dist/su` and `dist/ksud_wrapper` go to `/data/adb/su` and
 `/data/adb/ksu/bin/{su,ksud}`, and `libksud.so` is copied from the installed
-Manager's `nativeLibraryDir` to `/data/adb/ksu/bin/ksud.real`. The helper labels
+Manager's `nativeLibraryDir` to `/data/adb/ksu/bin/ksud.real`. The exploit labels
 `/data/adb` `u:object_r:system_file:s0` (0711) and `/data/adb/su`
 `system_file` (0755). BKY-W09's `appdomain` policy allows search on
 `system_file` but not `system_data_file`, so this label is required for the
 Manager's `untrusted_app` fallback `su` to execute; HBN-AL10's
-`system_data_file` label is not usable here. No ADB staging is required.
-`userspace/setup_bky_userspace.sh` remains as an optional manual reference
-script. The Manager may overwrite `/data/adb/ksud` with a real binary labelled
-`ksu_file` (unmapped in BKY policy); MatePadRoot's next run restores the wrapper
-symlink.
+`system_data_file` label is not usable here. The Manager may overwrite
+`/data/adb/ksud` with a real binary labelled `ksu_file` (unmapped in BKY
+policy); MatePadRoot's next run restores the wrapper symlink.
+`userspace/setup_bky_userspace.sh` can also deploy the same layout manually.
 
 ## Attribution
 
