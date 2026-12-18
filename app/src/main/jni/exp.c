@@ -36,6 +36,7 @@ static int  g_auto_soft_reboot = -1;
 static char g_ksu_prefs_path[256];
 static int  g_ksu_uid = -1;
 static char g_ksud_bin[256];
+static char g_ksu_libksud_path[256];
 static int  g_trigger_soft_reboot = 0;
 
 struct PatchRestore {
@@ -189,6 +190,20 @@ asm(
 );
 extern char bky_profile_start[], bky_profile_end[];
 
+asm(
+    ".section .rodata\n"
+    ".global ksu_su_bin_start\n.global ksu_su_bin_end\n"
+    "ksu_su_bin_start:\n.incbin \"ksu_su_bin\"\nksu_su_bin_end:\n"
+);
+extern char ksu_su_bin_start[], ksu_su_bin_end[];
+
+asm(
+    ".section .rodata\n"
+    ".global ksu_ksud_wrapper_bin_start\n.global ksu_ksud_wrapper_bin_end\n"
+    "ksu_ksud_wrapper_bin_start:\n.incbin \"ksu_ksud_wrapper_bin\"\nksu_ksud_wrapper_bin_end:\n"
+);
+extern char ksu_ksud_wrapper_bin_start[], ksu_ksud_wrapper_bin_end[];
+
 /* Pad payload to a multiple of 16 bytes in a heap buffer. Caller must free(). */
 static char *pad16(const char *data, size_t len, size_t *out_len) {
     size_t padded = (len + 15) & ~(size_t)15;
@@ -251,6 +266,135 @@ static int enter_init_mount_ns(void) {
     printf("init mount namespace setns failed: %s\n", strerror(saved));
     errno = saved;
     return -1;
+}
+
+static int write_file_from_memory(const char *path, const char *data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd < 0) {
+        printf("deploy: open %s failed: %s\n", path, strerror(errno));
+        return -1;
+    }
+    int rc = write_all_fd(fd, data, len);
+    if (rc != 0)
+        printf("deploy: write %s failed: %s\n", path, strerror(errno));
+    close(fd);
+    return rc;
+}
+
+static int copy_file_path(const char *src, const char *dst) {
+    int in = open(src, O_RDONLY);
+    if (in < 0) {
+        printf("deploy: open %s failed: %s\n", src, strerror(errno));
+        return -1;
+    }
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (out < 0) {
+        printf("deploy: open %s failed: %s\n", dst, strerror(errno));
+        close(in);
+        return -1;
+    }
+    char buf[65536];
+    int rc = 0;
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            printf("deploy: read %s failed: %s\n", src, strerror(errno));
+            rc = -1;
+            break;
+        }
+        if (n == 0) break;
+        if (write_all_fd(out, buf, (size_t)n) != 0) {
+            printf("deploy: write %s failed: %s\n", dst, strerror(errno));
+            rc = -1;
+            break;
+        }
+    }
+    close(in);
+    close(out);
+    return rc;
+}
+
+static int set_selinux_label(const char *path, const char *label, int symlink) {
+    if (symlink)
+        return lsetxattr(path, "security.selinux", label, strlen(label), 0);
+    return setxattr(path, "security.selinux", label, strlen(label), 0);
+}
+
+/*
+ * One-time (idempotent) KernelSU userspace deployment without ADB.  The app
+ * embeds su and the ksud driver-fd wrapper; libksud.so is copied from the
+ * installed KernelSU Manager APK's nativeLibraryDir before the Manager runs.
+ * /data/adb and /data/adb/su must be system_file on BKY-W09 so the
+ * untrusted_app Manager fallback `su` can traverse and execute /data/adb/su.
+ */
+static int deploy_ksu_userspace(void) {
+    static const char *const dirs[] = {
+        "/data/adb",
+        "/data/adb/ksu",
+        "/data/adb/ksu/bin",
+        "/data/adb/ksu/lib",
+        "/data/adb/ksu/log",
+        "/data/adb/ksu/module_configs",
+        "/data/adb/ksu/profile",
+        "/data/adb/ksu/profile/selinux",
+        "/data/adb/ksu/profile/templates",
+        "/data/adb/modules",
+    };
+
+    if (!g_ksu_libksud_path[0] || access(g_ksu_libksud_path, R_OK) != 0) {
+        printf("KernelSU userspace deploy skipped: libksud.so unavailable\n");
+        return -1;
+    }
+
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        if (mkdir(dirs[i], 0700) < 0 && errno != EEXIST) {
+            printf("deploy: mkdir %s failed: %s\n", dirs[i], strerror(errno));
+            return -1;
+        }
+        (void)chown(dirs[i], 0, 0);
+        if (strcmp(dirs[i], "/data/adb") == 0)
+            (void)chmod(dirs[i], 0711);
+        else if (strcmp(dirs[i], "/data/adb/ksu") == 0 ||
+                 strcmp(dirs[i], "/data/adb/modules") == 0)
+            (void)chmod(dirs[i], 0700);
+        else
+            (void)chmod(dirs[i], 0755);
+    }
+
+    if (write_file_from_memory("/data/adb/ksu/bin/ksud", ksu_ksud_wrapper_bin_start,
+                               (size_t)(ksu_ksud_wrapper_bin_end - ksu_ksud_wrapper_bin_start)) != 0 ||
+        write_file_from_memory("/data/adb/ksu/bin/su", ksu_su_bin_start,
+                               (size_t)(ksu_su_bin_end - ksu_su_bin_start)) != 0 ||
+        write_file_from_memory("/data/adb/su", ksu_su_bin_start,
+                               (size_t)(ksu_su_bin_end - ksu_su_bin_start)) != 0 ||
+        copy_file_path(g_ksu_libksud_path, "/data/adb/ksu/bin/ksud.real") != 0) {
+        return -1;
+    }
+
+    const char *files[] = {
+        "/data/adb/ksu/bin/ksud",
+        "/data/adb/ksu/bin/su",
+        "/data/adb/ksu/bin/ksud.real",
+        "/data/adb/su",
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        (void)chown(files[i], 0, 0);
+        (void)chmod(files[i], 0755);
+    }
+
+    (void)unlink("/data/adb/ksud");
+    if (symlink("/data/adb/ksu/bin/ksud", "/data/adb/ksud") != 0)
+        printf("deploy: symlink ksud failed: %s\n", strerror(errno));
+
+    if (set_selinux_label("/data/adb", "u:object_r:system_file:s0", 0) != 0)
+        printf("deploy: label /data/adb failed: %s\n", strerror(errno));
+    if (set_selinux_label("/data/adb/su", "u:object_r:system_file:s0", 0) != 0)
+        printf("deploy: label /data/adb/su failed: %s\n", strerror(errno));
+    (void)set_selinux_label("/data/adb/ksud", "u:object_r:system_file:s0", 1);
+
+    printf("KernelSU userspace deployed (/data/adb)\n");
+    return 0;
 }
 
 static int read_selinux_ctx(const char *path, char *ctx, size_t ctx_sz) {
@@ -610,6 +754,8 @@ static int setup(int argc, char **argv) {
             g_ksu_uid = atoi(argv[++i]);
         else if (!strcmp(a, "--ksud-bin") && i + 1 < argc)
             snprintf(g_ksud_bin, sizeof(g_ksud_bin), "%s", argv[++i]);
+        else if (!strcmp(a, "--ksu-libksud") && i + 1 < argc)
+            snprintf(g_ksu_libksud_path, sizeof(g_ksu_libksud_path), "%s", argv[++i]);
         else if (!strcmp(a, "--trigger-soft-reboot") && i + 1 < argc) {
             const char *v = argv[++i];
             g_trigger_soft_reboot = (v[0] == '1' || v[0] == 't' || v[0] == 'T') ? 1 : 0;
@@ -714,6 +860,7 @@ int main(int argc, char **argv) {
         if (acquire_root_bridge() != 0)
             return 3;
         (void)enter_init_mount_ns();
+        (void)deploy_ksu_userspace();
         int arc = apply_ksu_soft_reboot_pref();
         if (g_trigger_soft_reboot && g_auto_soft_reboot == 1) {
             if (trigger_ksu_soft_reboot() == 0) {
@@ -730,6 +877,7 @@ int main(int argc, char **argv) {
     if (acquire_root_bridge() != 0)
         return 0;
     (void)enter_init_mount_ns();
+    (void)deploy_ksu_userspace();
     (void)apply_ksu_soft_reboot_pref();
     if (g_trigger_soft_reboot && g_auto_soft_reboot == 1) {
         if (trigger_ksu_soft_reboot() == 0) {

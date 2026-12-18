@@ -16,7 +16,7 @@ set_target_properties(matepadroot PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
 
 set_source_files_properties(exp.c PROPERTIES
-    OBJECT_DEPENDS "${JNI_DIR}/ksu_bky.ko;${JNI_DIR}/timer_dyn;${JNI_DIR}/bky_profile.bin")
+    OBJECT_DEPENDS "${JNI_DIR}/ksu_bky.ko;${JNI_DIR}/timer_dyn;${JNI_DIR}/bky_profile.bin;${JNI_DIR}/ksu_su_bin;${JNI_DIR}/ksu_ksud_wrapper_bin")
 
 target_link_libraries(matepadroot log)
 target_link_options(matepadroot PRIVATE -Wl,-z,max-page-size=16384)
