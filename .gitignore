@@ -10,10 +10,6 @@ keystore.jks
 .idea/
 .DS_Store
 
-# Generated native payload binaries
-app/src/main/jni/splicehelper
-app/src/main/jni/launcher
-app/src/main/jni/tiny_rshd
 
 # Python cache
 __pycache__/

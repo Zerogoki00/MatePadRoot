@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
-"""Start MatePadRoot on the Huawei BKY-W09, wait for the root shell + module,
-forward tcp/31339 and attach an interactive terminal.
+"""Start MatePadRoot on a connected Android device and wait for the
+KernelSU-compatible kernel module.
+
+The app loads the kernel module through the DirtyFrag/init-hook/timer chain and
+then opens the KernelSU Manager automatically. This helper waits for the device
+to boot and be unlocked (it never changes lock settings or injects input),
+installs/launches MatePadRoot if needed, and verifies that `kernelsu` loaded.
 
 Research use on the user's own device only.
 """
@@ -8,53 +13,76 @@ Research use on the user's own device only.
 import argparse
 import os
 import re
-import secrets
-import select
-import shutil
-import socket
 import subprocess
 import sys
-import termios
 import time
-import tty
 from pathlib import Path
 
-DEFAULT_SERIAL = "DEVICE_SERIAL"
 PACKAGE = "com.matepad.root"
 ACTIVITY = "com.matepad.root/.MainActivity"
-REMOTE_SHELL_PORT = 31339
-DEFAULT_LOCAL_PORT = 31339
+KERNELSU_PACKAGE = "me.weishu.kernelsu"
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEFAULT_APK = TOOLS_DIR.parent / "app" / "build" / "outputs" / "apk" / "debug" / "MatePadRoot_1.0.apk"
-DEFAULT_PTY = TOOLS_DIR / "mp_pty"
-REMOTE_PTY = "/data/local/tmp/mp_pty"
 
 
 class HelperError(Exception):
     pass
 
 
+def adb_command(serial):
+    cmd = ["adb"]
+    if serial:
+        cmd += ["-s", serial]
+    return cmd
+
+
+def run_adb(serial, args, timeout=20.0):
+    cmd = adb_command(serial) + list(args)
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, text=True, errors="replace")
+    except FileNotFoundError:
+        raise HelperError("adb not found in PATH")
+    except subprocess.TimeoutExpired:
+        raise HelperError("command timed out after %.0fs: %s" %
+                          (timeout, " ".join(cmd)))
+    out = (p.stdout or "").replace("\r\n", "\n").replace("\r", "\n")
+    return p.returncode, out
+
+
+def resolve_serial(explicit):
+    if explicit:
+        return explicit
+    env_serial = os.environ.get("MATEPAD_SERIAL") or os.environ.get("ANDROID_SERIAL")
+    if env_serial:
+        return env_serial
+    rc, out = run_adb(None, ["devices"], timeout=5.0)
+    devices = []
+    if rc == 0:
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "device":
+                devices.append(parts[0])
+    if len(devices) == 1:
+        return devices[0]
+    if not devices:
+        raise HelperError("no adb device in 'device' state; connect the device "
+                          "or pass --serial")
+    raise HelperError("multiple adb devices (%s); choose one with --serial or "
+                      "MATEPAD_SERIAL" % ", ".join(devices))
+
+
 class Device:
-    def __init__(self, serial: str):
+    def __init__(self, serial):
         self.serial = serial
-        self.base = ["adb", "-s", serial]
 
     def run(self, args, timeout=20.0, check=False):
-        cmd = self.base + list(args)
-        try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               timeout=timeout, text=True, errors="replace")
-        except FileNotFoundError:
-            raise HelperError("adb not found in PATH")
-        except subprocess.TimeoutExpired:
-            raise HelperError("command timed out after %.0fs: %s" %
-                              (timeout, " ".join(cmd)))
-        out = (p.stdout or "").replace("\r\n", "\n").replace("\r", "\n")
-        if check and p.returncode != 0:
-            raise HelperError("command failed (%d): %s\n%s" %
-                              (p.returncode, " ".join(cmd), out.strip()))
-        return p.returncode, out
+        rc, out = run_adb(self.serial, args, timeout=timeout)
+        if check and rc != 0:
+            raise HelperError("command failed (%d): adb %s\n%s" %
+                              (rc, " ".join(args), out.strip()))
+        return rc, out
 
     def shell(self, command, timeout=15.0):
         return self.run(["shell", command], timeout=timeout)
@@ -101,8 +129,8 @@ class Device:
             print()
         raise HelperError("Android did not finish booting within %.0fs" % timeout)
 
-    def package_path(self):
-        rc, out = self.shell("pm path %s" % PACKAGE, timeout=10.0)
+    def package_path(self, package=PACKAGE):
+        rc, out = self.shell("pm path %s" % package, timeout=10.0)
         if rc == 0:
             for line in out.splitlines():
                 if line.strip().startswith("package:"):
@@ -133,178 +161,6 @@ class Device:
             return True
         return False
 
-    def adb_forward_list(self):
-        rc, out = self.run(["forward", "--list"], timeout=5.0)
-        return out if rc == 0 else ""
-
-    def ensure_forward(self, local_port):
-        rule = "tcp:%d tcp:%d" % (local_port, REMOTE_SHELL_PORT)
-        existing = self.adb_forward_list()
-        exists = any((" %s" % rule) in (" " + line.replace("\t", " ")) and self.serial in line
-                     for line in existing.splitlines())
-        if exists:
-            print("[*] using existing adb forward %s" % rule)
-            return False
-        rc, out = self.run(["forward", "tcp:%d" % local_port, "tcp:%d" % REMOTE_SHELL_PORT], timeout=10.0)
-        if rc != 0:
-            raise HelperError("adb forward %s failed: %s\n"
-                              "Try a free local port with --local-port." % (rule, out.strip()))
-        print("[*] forwarded host tcp/%d -> device tcp/%d" % (local_port, REMOTE_SHELL_PORT))
-        return True
-
-    def remove_forward(self, local_port):
-        self.run(["forward", "--remove", "tcp:%d" % local_port], timeout=5.0)
-
-
-# ---------------------------------------------------------------------------
-# Socket shell helpers (through the adb forward)
-
-def _recv_until(sock, needle, timeout, max_bytes=131072):
-    sock.settimeout(0.2)
-    data = bytearray()
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            chunk = sock.recv(8192)
-        except socket.timeout:
-            continue
-        except OSError:
-            break
-        if not chunk:
-            break
-        data.extend(chunk)
-        if needle in data:
-            return bytes(data), True
-        if len(data) > max_bytes:
-            del data[:len(data) - max_bytes]
-    return bytes(data), False
-
-
-def _connect(port, timeout=2.0):
-    try:
-        return socket.create_connection(("127.0.0.1", port), timeout=timeout)
-    except OSError:
-        return None
-
-
-def probe_shell(port, timeout=2.5):
-    """Connect to the forwarded root shell and verify uid=0. Returns info or None."""
-    s = _connect(port, timeout=min(1.5, timeout))
-    if not s:
-        return None
-    try:
-        marker = b"__MATE_PROBE_OK__"
-        try:
-            s.sendall(b"id; echo " + marker + b"\n")
-        except OSError:
-            return None
-        data, found = _recv_until(s, marker, timeout=timeout)
-        if not found or b"uid=0(root)" not in data:
-            return None
-        m = re.search(rb"context=([^\s]+)", data)
-        ctx = m.group(1).decode("utf-8", "replace") if m else "unknown"
-        return {"context": ctx, "raw": data}
-    finally:
-        try:
-            s.close()
-        except OSError:
-            pass
-
-
-def run_shell_command(port, command, timeout=15.0):
-    """Run one command in a fresh shell connection; returns (rc, output)."""
-    s = _connect(port, timeout=2.0)
-    if not s:
-        raise HelperError("cannot connect to forwarded shell on 127.0.0.1:%d" % port)
-    token = secrets.token_hex(4)
-    marker = "__MATE_END_%s__" % token
-    try:
-        # Consume the initial shell warning/prompt before sending the command.
-        drain_prompt(s, timeout=2.0)
-        payload = ("%s\n__mp_rc=$?\necho %s${__mp_rc}__\n" % (command, marker)).encode()
-        try:
-            s.sendall(payload)
-        except OSError as e:
-            raise HelperError("failed to send command to shell: %s" % e)
-        data, found = _recv_until(s, marker.encode(), timeout=timeout)
-        if not found:
-            raise HelperError("command timed out after %.0fs: %s" % (timeout, command))
-        text = data.decode("utf-8", "replace").replace("\r", "")
-        # Find the last marker occurrence: echo prints <marker><rc>__
-        m = None
-        for m in re.finditer(re.escape(marker) + r"(\d+)__", text):
-            pass
-        rc = int(m.group(1)) if m else 1
-        before = text[:m.start()] if m else text
-        # Safety cleanup for any leftover prompt/non-tty warning fragments.
-        lines = []
-        for line in before.splitlines():
-            if line.startswith("/system/bin/sh: can't find tty fd"):
-                continue
-            if line.startswith("/system/bin/sh: warning: won't have full job control"):
-                continue
-            line = re.sub(r"^(?:[^\n]*:/ )?[#$] ", "", line)
-            if line in (":/ #", ":/ $"):
-                continue
-            lines.append(line)
-        return rc, "\n".join(lines)
-    finally:
-        try:
-            s.close()
-        except OSError:
-            pass
-
-
-def wait_for_shell(port, timeout, dev=None):
-    print("[*] waiting for root shell on forwarded tcp/%d" % port, end="", flush=True)
-    deadline = time.monotonic() + timeout
-    last_dot = time.monotonic()
-    last_forward = time.monotonic()
-    while time.monotonic() < deadline:
-        # adb can drop forward rules if a device transport re-enumerates.
-        if dev is not None and time.monotonic() - last_forward >= 3.0:
-            dev.run(["forward", "tcp:%d" % port, "tcp:%d" % REMOTE_SHELL_PORT], timeout=5.0)
-            last_forward = time.monotonic()
-        info = probe_shell(port, timeout=3.5)
-        if info:
-            print(" ok", flush=True)
-            return info
-        if time.monotonic() - last_dot >= 1.0:
-            sys.stdout.write(".")
-            sys.stdout.flush()
-            last_dot = time.monotonic()
-        time.sleep(0.35)
-    print(" timeout", flush=True)
-    return None
-
-
-def wait_for_module(port, timeout):
-    print("[*] waiting for matepadroot kernel module", end="", flush=True)
-    deadline = time.monotonic() + timeout
-    last_dot = time.monotonic()
-    while time.monotonic() < deadline:
-        try:
-            rc, out = run_shell_command(port, "cat /proc/modules 2>/dev/null", timeout=4.0)
-            if "matepadroot" in out:
-                print(" ok", flush=True)
-                for line in out.splitlines():
-                    if line.startswith("matepadroot "):
-                        print("[+] %s" % line.strip())
-                        break
-                return True
-        except HelperError:
-            pass
-        if time.monotonic() - last_dot >= 1.0:
-            sys.stdout.write(".")
-            sys.stdout.flush()
-            last_dot = time.monotonic()
-        time.sleep(0.55)
-    print(" timeout", flush=True)
-    return False
-
-
-# ---------------------------------------------------------------------------
-# Device state helpers
 
 def wait_until_unlocked(dev, timeout):
     """Wait for the user to unlock the screen; never changes lock settings."""
@@ -345,11 +201,10 @@ def ensure_apk(dev, apk_path, force_install):
     return dev.package_path()
 
 
-def launch_app(dev, serial_timeout=20.0):
-    activity = ACTIVITY
+def launch_app(dev, timeout=20.0):
     last_out = ""
     for attempt in range(1, 5):
-        rc, out = dev.shell("am start -W -n %s" % activity, timeout=serial_timeout)
+        rc, out = dev.shell("am start -W -n %s" % ACTIVITY, timeout=timeout)
         last_out = out.strip()
         if rc == 0 and ("Error:" not in out and "Exception" not in out) and (
                 "Status: ok" in out or "Activity:" in out or "Warning: Activity not started" in out):
@@ -363,255 +218,84 @@ def launch_app(dev, serial_timeout=20.0):
         if attempt < 4:
             time.sleep(1.0)
             continue
-    raise HelperError("failed to start %s:\n%s" % (activity, last_out))
+    raise HelperError("failed to start %s:\n%s" % (ACTIVITY, last_out))
 
 
-# ---------------------------------------------------------------------------
-# Terminal handling
-
-def drain_prompt(sock, timeout=2.0):
-    """Read until a shell prompt appears or timeout; returns bytes read."""
-    sock.settimeout(0.2)
-    data = bytearray()
+def wait_for_ksu_module(dev, timeout):
+    print("[*] waiting for kernelsu kernel module", end="", flush=True)
     deadline = time.monotonic() + timeout
+    last_dot = time.monotonic()
     while time.monotonic() < deadline:
-        try:
-            chunk = sock.recv(4096)
-        except socket.timeout:
-            continue
-        except OSError:
-            break
-        if not chunk:
-            break
-        data.extend(chunk)
-        if re.search(rb"(?m)(^|\n)[^\n]*[#$] $", bytes(data)) or b":/ # " in data:
-            break
-    return bytes(data)
+        rc, out = dev.shell("cat /proc/modules 2>/dev/null", timeout=5.0)
+        if rc == 0:
+            for line in out.splitlines():
+                if line.startswith("kernelsu "):
+                    print(" ok", flush=True)
+                    print("[+] %s" % line.strip())
+                    return True
+        # Fallback in case /proc/modules is restricted on another build.
+        rc, out = dev.shell("test -e /dev/ksu_hbn && echo yes || echo no", timeout=5.0)
+        if rc == 0 and out.strip() == "yes":
+            print(" ok", flush=True)
+            print("[+] /dev/ksu_hbn is present")
+            return True
+        if time.monotonic() - last_dot >= 1.0:
+            sys.stdout.write(".")
+            sys.stdout.flush()
+            last_dot = time.monotonic()
+        time.sleep(0.5)
+    print(" timeout", flush=True)
+    return False
 
-
-def raw_relay(sock):
-    fd_in = sys.stdin.fileno()
-    fd_out = sys.stdout.fileno()
-    if not sys.stdin.isatty():
-        raise HelperError("stdin is not a terminal; use --command for non-interactive use")
-    old_attr = termios.tcgetattr(fd_in)
-    sock.setblocking(False)
-    try:
-        tty.setraw(fd_in)
-        while True:
-            rlist, _, _ = select.select([sock, fd_in], [], [])
-            if fd_in in rlist:
-                try:
-                    data = os.read(fd_in, 4096)
-                except OSError:
-                    break
-                if not data:
-                    # Send EOF (Ctrl-D) to the remote terminal if possible.
-                    try:
-                        sock.sendall(b"\x04")
-                    except OSError:
-                        pass
-                    break
-                pos = 0
-                while pos < len(data):
-                    try:
-                        n = sock.send(data[pos:])
-                        if n <= 0:
-                            return
-                        pos += n
-                    except BlockingIOError:
-                        select.select([], [sock], [], 1.0)
-                    except OSError:
-                        return
-            if sock in rlist:
-                try:
-                    data = sock.recv(65536)
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    break
-                if not data:
-                    break
-                pos = 0
-                while pos < len(data):
-                    try:
-                        n = os.write(fd_out, data[pos:])
-                        pos += n
-                    except OSError:
-                        break
-    finally:
-        termios.tcsetattr(fd_in, termios.TCSADRAIN, old_attr)
-
-
-def push_pty_helper(dev):
-    local = DEFAULT_PTY
-    if not local.is_file():
-        return None
-    try:
-        rc, out = dev.run(["push", str(local), REMOTE_PTY], timeout=20.0)
-        if rc != 0:
-            print("[!] could not push pty helper: %s" % out.strip())
-            return None
-        dev.shell("chmod 755 %s" % REMOTE_PTY, timeout=5.0)
-        return REMOTE_PTY
-    except HelperError as e:
-        print("[!] pty helper setup failed: %s" % e)
-        return None
-
-
-def interactive_session(port, use_pty, module_loaded, dev):
-    cols, rows = shutil.get_terminal_size((120, 40))
-    pty_remote = None
-    if use_pty and module_loaded:
-        pty_remote = push_pty_helper(dev)
-    elif use_pty and not module_loaded:
-        print("[!] kernel module not loaded; falling back to plain shell (SELinux restrictions apply)")
-
-    sock = _connect(port, timeout=3.0)
-    if not sock:
-        raise HelperError("cannot connect to forwarded shell on 127.0.0.1:%d" % port)
-
-    initial_data = b""
-    if pty_remote:
-        # Drain the non-tty outer shell banner/prompt, then replace it with the
-        # real PTY shell via exec.
-        drain_prompt(sock, timeout=2.0)
-        try:
-            sock.sendall(("exec %s %d %d\n" % (pty_remote, rows, cols)).encode())
-        except OSError:
-            pass
-        initial_data = drain_prompt(sock, timeout=3.0)
-        if not initial_data:
-            # exec failed/closed; fall back to a fresh plain shell connection.
-            try:
-                sock.close()
-            except OSError:
-                pass
-            print("[!] remote PTY failed to start; falling back to plain shell")
-            pty_remote = None
-            sock = _connect(port, timeout=3.0)
-            if not sock:
-                raise HelperError("cannot reconnect to forwarded shell")
-        else:
-            print("[*] remote PTY shell started (TERM=xterm-256color, %dx%d)" % (cols, rows))
-
-    if not pty_remote:
-        # Plain fallback: show the remote shell's initial prompt/warnings as-is.
-        sock.setblocking(False)
-    print("[*] interactive root shell ready; type 'exit' or Ctrl-D to leave", flush=True)
-    if initial_data:
-        try:
-            os.write(sys.stdout.fileno(), initial_data)
-        except OSError:
-            pass
-    try:
-        raw_relay(sock)
-    finally:
-        try:
-            sock.close()
-        except OSError:
-            pass
-    print("\n[*] root shell session ended")
-
-
-def command_session(port, command, timeout):
-    rc, out = run_shell_command(port, command, timeout=timeout)
-    if out:
-        sys.stdout.write(out)
-        if not out.endswith("\n"):
-            sys.stdout.write("\n")
-        sys.stdout.flush()
-    return rc
-
-
-# ---------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Start MatePadRoot on the Huawei BKY-W09, wait for the root "
-                    "shell + kernel module, forward tcp/31339 and attach a terminal.")
-    parser.add_argument("-s", "--serial", default=os.environ.get("MATE_PAD_SERIAL", DEFAULT_SERIAL),
-                        help="ADB serial (default: %s)" % DEFAULT_SERIAL)
+        description="Start MatePadRoot and wait for the KernelSU-compatible "
+                    "kernel module; the app opens KernelSU Manager after success.")
+    parser.add_argument("-s", "--serial",
+                        default=os.environ.get("MATEPAD_SERIAL"),
+                        help="ADB serial (default: auto-detect the single attached "
+                             "device, or use MATEPAD_SERIAL/ANDROID_SERIAL)")
     parser.add_argument("--apk", default=os.environ.get("MATEPAD_APK", str(DEFAULT_APK)),
                         help="MatePadRoot APK to install if needed")
     parser.add_argument("--install", action="store_true",
                         help="reinstall the APK before starting")
-    parser.add_argument("--local-port", type=int, default=DEFAULT_LOCAL_PORT,
-                        help="host port to forward to device tcp/%d (default %d)" %
-                             (REMOTE_SHELL_PORT, DEFAULT_LOCAL_PORT))
-    parser.add_argument("--timeout", type=float, default=90.0,
-                        help="root-shell wait timeout in seconds (default 90)")
     parser.add_argument("--boot-timeout", type=float, default=90.0,
                         help="device/boot wait timeout in seconds (default 90)")
-    parser.add_argument("--module-timeout", type=float, default=30.0,
-                        help="kernel-module wait timeout in seconds (default 30)")
-    parser.add_argument("--no-wait-module", action="store_true",
-                        help="do not wait for the matepadroot kernel module")
-    parser.add_argument("--require-module", action="store_true",
-                        help="fail if the kernel module does not load")
-    parser.add_argument("--command", "-c", metavar="CMD",
-                        help="run one command and exit (non-interactive)")
-    parser.add_argument("--plain-shell", action="store_true",
-                        help="do not use the remote PTY helper; use the plain 31339 shell")
-    parser.add_argument("--keep-forward", action="store_true",
-                        help="leave the adb forward in place on exit")
+    parser.add_argument("--module-timeout", type=float, default=60.0,
+                        help="kernel-module wait timeout in seconds (default 60)")
     parser.add_argument("--unlock-timeout", type=float, default=600.0,
                         help="seconds to wait for the screen to be unlocked; 0 = forever (default 600)")
     args = parser.parse_args()
 
-    dev = Device(args.serial)
-    created_forward = False
     try:
-        print("[*] device: %s" % args.serial)
+        serial = resolve_serial(args.serial)
+        dev = Device(serial)
+        print("[*] device: %s" % serial)
         dev.wait_device(args.boot_timeout)
         dev.wait_boot(args.boot_timeout)
-        created_forward = dev.ensure_forward(args.local_port)
 
-        info = probe_shell(args.local_port, timeout=2.0)
-        if info:
-            print("[+] root shell already active on this boot (uid=0, context=%s)" % info["context"])
+        if not wait_until_unlocked(dev, args.unlock_timeout):
+            raise HelperError("screen is still locked; unlock the tablet and rerun the helper")
+        ensure_apk(dev, args.apk, args.install)
+        if not wait_until_unlocked(dev, args.unlock_timeout):
+            raise HelperError("screen is still locked; unlock the tablet and rerun the helper")
+
+        launch_app(dev)
+        if not wait_for_ksu_module(dev, args.module_timeout):
+            rc, log = dev.run(["logcat", "-d", "-t", "60", "-s", "MatePadRoot"], timeout=8.0)
+            tail = "\n".join(log.splitlines()[-25:])
+            raise HelperError(
+                "kernelsu module did not load within %.0fs.\n"
+                "If this boot already tried MatePadRoot once, reboot the tablet and retry.\n\n"
+                "Recent MatePadRoot log:\n%s" % (args.module_timeout, tail.strip()))
+
+        print("[+] KernelSU module loaded")
+        if not dev.package_path(KERNELSU_PACKAGE):
+            print("[!] KernelSU Manager (%s) is not installed; install it to open the manager UI"
+                  % KERNELSU_PACKAGE)
         else:
-            if not wait_until_unlocked(dev, args.unlock_timeout):
-                raise HelperError("screen is still locked; unlock the tablet and rerun the helper")
-            ensure_apk(dev, args.apk, args.install)
-            if not wait_until_unlocked(dev, args.unlock_timeout):
-                raise HelperError("screen is still locked; unlock the tablet and rerun the helper")
-            launch_app(dev)
-            info = wait_for_shell(args.local_port, args.timeout, dev)
-            if not info:
-                rc, log = dev.run(["logcat", "-d", "-s", "MatePadRoot"], timeout=8.0)
-                tail = "\n".join(log.splitlines()[-25:])
-                raise HelperError(
-                    "root shell did not appear within %.0fs.\n"
-                    "If this boot already tried MatePadRoot once, reboot the tablet and retry.\n\n"
-                    "Recent MatePadRoot log:\n%s" % (args.timeout, tail.strip()))
-            print("[+] root shell ready: uid=0(root), context=%s" % info["context"])
-
-        module_loaded = False
-        if args.no_wait_module:
-            try:
-                rc, out = run_shell_command(args.local_port, "cat /proc/modules 2>/dev/null", timeout=5.0)
-                module_loaded = "matepadroot" in out
-            except HelperError:
-                module_loaded = False
-        else:
-            module_loaded = wait_for_module(args.local_port, args.module_timeout)
-            if not module_loaded:
-                if args.require_module:
-                    raise HelperError("matepadroot kernel module did not load within %.0fs" %
-                                      args.module_timeout)
-                print("[!] matepadroot kernel module not loaded yet; "
-                      "the root shell is still usable with dumpstate SELinux restrictions")
-
-        if args.command is not None:
-            rc = command_session(args.local_port, args.command, timeout=max(10.0, args.timeout))
-            return rc
-
-        if not sys.stdin.isatty():
-            raise HelperError("stdin is not a terminal; use --command for non-interactive use")
-
-        print("[*] forwarding: tcp:%d -> device tcp:%d" % (args.local_port, REMOTE_SHELL_PORT))
-        interactive_session(args.local_port, not args.plain_shell, module_loaded, dev)
+            print("[*] KernelSU Manager opens automatically after MatePadRoot succeeds")
         return 0
     except KeyboardInterrupt:
         print("\n[!] interrupted")
@@ -619,9 +303,6 @@ def main():
     except HelperError as e:
         print("[!] error: %s" % e, file=sys.stderr)
         return 1
-    finally:
-        if created_forward and not args.keep_forward:
-            dev.remove_forward(args.local_port)
 
 
 if __name__ == "__main__":

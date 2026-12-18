@@ -1,6 +1,9 @@
 package com.matepad.root;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -17,14 +20,8 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity implements IReporter {
 
     private static final String TAG = "MatePadRoot";
-
-    private static final String SHELL_HELP =
-            "\n=== MatePadRoot shell connection ===\n"
-            + "Log output (host) : adb logcat -s MatePadRoot\n"
-            + "On-demand shell   : adb forward tcp:31339 tcp:31339 && nc 127.0.0.1 31339\n"
-            + "Command server    : adb forward tcp:31337 tcp:31337 (ID, READ, WRITE, LS, SHELL)\n"
-            + "Auto reverse shell: host listener on tcp/31340 (device connects to 192.0.2.10:31340)\n"
-            + "Root domain       : u:r:dumpstate:s0 (uid=0)\n";
+    private static final String KERNELSU_PACKAGE = "me.weishu.kernelsu";
+    private static final String KERNELSU_ACTIVITY = "me.weishu.kernelsu.ui.MainActivity";
 
     private Button btnRun;
     private ScrollView outputScroll;
@@ -63,16 +60,49 @@ public class MainActivity extends Activity implements IReporter {
     private void runExploit() {
         try {
             int rc = ExploitRunner.run(this, this);
-            String msg = rc == 0 ? "MatePadRoot: SUCCESS"
-                    : rc == 2 ? "MatePadRoot: Error - setup failed"
-                    : "MatePadRoot: Error - failed to patch files";
-            mMain.post(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
+            if (rc == 0) {
+                report("\nMatePadRoot: SUCCESS\n");
+                mMain.post(() -> {
+                    Toast.makeText(this, "MatePadRoot: SUCCESS", Toast.LENGTH_LONG).show();
+                    openKernelSU();
+                });
+            } else {
+                String msg = rc == 2 ? "MatePadRoot: Error - setup failed"
+                        : "MatePadRoot: Error - failed to patch files";
+                report("\n" + msg + "\n");
+                mMain.post(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
+            }
         } catch (Exception e) {
             Log.e(TAG, "exploit exception", e);
             report("\nexception: " + e + "\n");
         } finally {
-            report(SHELL_HELP);
             mMain.post(() -> btnRun.setEnabled(true));
         }
+    }
+
+    private void openKernelSU() {
+        Intent intent = new Intent();
+        intent.setComponent(new ComponentName(KERNELSU_PACKAGE, KERNELSU_ACTIVITY));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        try {
+            startActivity(intent);
+            report("[*] KernelSU Manager launched\n");
+            return;
+        } catch (ActivityNotFoundException ignored) {
+            // Fall back to the package's launcher activity below.
+        }
+        Intent launch = getPackageManager().getLaunchIntentForPackage(KERNELSU_PACKAGE);
+        if (launch != null) {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            try {
+                startActivity(launch);
+                report("[*] KernelSU Manager launched\n");
+                return;
+            } catch (ActivityNotFoundException ignored) {
+                // Fall through to the error message.
+            }
+        }
+        report("[!] KernelSU Manager (" + KERNELSU_PACKAGE + ") is not installed\n");
+        Toast.makeText(this, "KernelSU Manager is not installed", Toast.LENGTH_LONG).show();
     }
 }

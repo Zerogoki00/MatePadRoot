@@ -28,7 +28,7 @@ Prerequisites:
 
 ```sh
 export ORIG_KDIR=/tmp/bky_src_full/Code_Opensource/kernel
-export KBUILD=$HOME/huawei-bky/bky_kbuild
+export KBUILD="$HOME/huawei-bky/bky_kbuild"
 ./build/prepare_kbuild.sh
 ./build/build_kmod.sh
 ```

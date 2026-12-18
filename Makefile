@@ -10,4 +10,3 @@ release:
 
 clean:
 	./gradlew clean
-	rm -f app/src/main/jni/splicehelper app/src/main/jni/launcher app/src/main/jni/tiny_rshd
