@@ -35,6 +35,8 @@ static int  g_prefs_only = 0;
 static int  g_auto_soft_reboot = -1;
 static char g_ksu_prefs_path[256];
 static int  g_ksu_uid = -1;
+static char g_ksud_bin[256];
+static int  g_trigger_soft_reboot = 0;
 
 struct PatchRestore {
     const char *lib;
@@ -413,6 +415,78 @@ static int apply_ksu_soft_reboot_pref(void) {
     return 0;
 }
 
+/*
+ * Trigger KernelSU's userspace soft reboot after a successful root.  The ksud
+ * wrapper supplies the anon_inode driver fd and ksud.real daemonizes itself; the
+ * fixed LKM makes its daemon fall back to setpgid(0, 0), so it survives the
+ * stop/start cycle.
+ */
+static int trigger_ksu_soft_reboot(void) {
+    if (!g_ksud_bin[0]) {
+        printf("KernelSU soft reboot skipped: ksud path unavailable\n");
+        return -1;
+    }
+    printf("KernelSU soft reboot: starting...\n");
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("KernelSU soft reboot fork failed: %s\n", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            (void)dup2(dn, STDOUT_FILENO);
+            (void)dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        execl(g_ksud_bin, g_ksud_bin, "soft-reboot", (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("KernelSU soft reboot command failed (status=0x%x)\n", status);
+        return -1;
+    }
+    printf("KernelSU soft reboot triggered\n");
+    return 0;
+}
+
+/*
+ * Detach a root helper that survives the userspace stop/start cycle and opens
+ * KernelSU Manager once sys.boot_completed returns to 1.
+ */
+static void spawn_manager_opener(void) {
+    pid_t pid = fork();
+    if (pid < 0)
+        return;
+    if (pid == 0) {
+        (void)setsid();
+        pid_t pid2 = fork();
+        if (pid2 > 0)
+            _exit(0);
+        if (pid2 < 0)
+            _exit(1);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            (void)dup2(dn, STDIN_FILENO);
+            (void)dup2(dn, STDOUT_FILENO);
+            (void)dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        execl("/system/bin/sh", "sh", "-c",
+              "i=0; while [ \"$(getprop sys.boot_completed)\" = 1 ] && "
+              "[ $i -lt 15 ]; do sleep 1; i=$((i+1)); done; i=0; "
+              "while [ \"$(getprop sys.boot_completed)\" != 1 ] && "
+              "[ $i -lt 90 ]; do sleep 1; i=$((i+1)); done; "
+              "am start -n me.weishu.kernelsu/.ui.MainActivity",
+              (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+}
+
 int find_hook_target(const char *lib, const char *sym,
                      uint64_t *hook, uint64_t *payload, uint32_t *first_insn,
                      size_t shellcode_size);
@@ -503,8 +577,9 @@ static int hex_to_bytes(const char *hex, uint8_t *out, size_t len) {
 static void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s --encap-port N --sender-port N --spi N --aes-key HEX\n"
-            "       [--auto-soft-reboot 0|1 --ksu-prefs PATH --ksu-uid UID]\n"
-            "       %s --prefs-only [--auto-soft-reboot 0|1 --ksu-prefs PATH --ksu-uid UID]\n",
+            "       [--auto-soft-reboot 0|1 --ksu-prefs PATH --ksu-uid UID\n"
+            "        --ksud-bin PATH --trigger-soft-reboot 0|1]\n"
+            "       %s --prefs-only [same preference options]\n",
             argv0, argv0);
 }
 
@@ -533,6 +608,12 @@ static int setup(int argc, char **argv) {
             snprintf(g_ksu_prefs_path, sizeof(g_ksu_prefs_path), "%s", argv[++i]);
         else if (!strcmp(a, "--ksu-uid") && i + 1 < argc)
             g_ksu_uid = atoi(argv[++i]);
+        else if (!strcmp(a, "--ksud-bin") && i + 1 < argc)
+            snprintf(g_ksud_bin, sizeof(g_ksud_bin), "%s", argv[++i]);
+        else if (!strcmp(a, "--trigger-soft-reboot") && i + 1 < argc) {
+            const char *v = argv[++i];
+            g_trigger_soft_reboot = (v[0] == '1' || v[0] == 't' || v[0] == 'T') ? 1 : 0;
+        }
         else { usage(argv[0]); return 2; }
     }
     if (g_prefs_only) {
@@ -633,15 +714,28 @@ int main(int argc, char **argv) {
         if (acquire_root_bridge() != 0)
             return 3;
         (void)enter_init_mount_ns();
-        return apply_ksu_soft_reboot_pref() == 0 ? 0 : 4;
+        int arc = apply_ksu_soft_reboot_pref();
+        if (g_trigger_soft_reboot && g_auto_soft_reboot == 1) {
+            if (trigger_ksu_soft_reboot() == 0) {
+                spawn_manager_opener();
+                return 10;
+            }
+        }
+        return arc == 0 ? 0 : 4;
     }
 
     int rc = exploit();
-    if (rc == 0) {
-        if (acquire_root_bridge() == 0) {
-            (void)enter_init_mount_ns();
-            (void)apply_ksu_soft_reboot_pref();
+    if (rc != 0)
+        return rc;
+    if (acquire_root_bridge() != 0)
+        return 0;
+    (void)enter_init_mount_ns();
+    (void)apply_ksu_soft_reboot_pref();
+    if (g_trigger_soft_reboot && g_auto_soft_reboot == 1) {
+        if (trigger_ksu_soft_reboot() == 0) {
+            spawn_manager_opener();
+            return 10;
         }
     }
-    return rc;
+    return 0;
 }

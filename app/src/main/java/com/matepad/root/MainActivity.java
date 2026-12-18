@@ -128,7 +128,7 @@ public class MainActivity extends Activity implements IReporter {
         });
 
         TextView summary = new TextView(this);
-        summary.setText("Sets KernelSU Manager's \"Soft restart instead of reboot\" preference before KernelSU opens, so module changes use soft restart instead of a full reboot.");
+        summary.setText("After a successful root, sets KernelSU Manager's soft_reboot preference and triggers a KernelSU soft restart (userspace reboot); KernelSU Manager reopens afterward. Module changes also use soft restart.");
         summary.setTextSize(13);
         summary.setPadding(0, dp(4), 0, 0);
 
@@ -145,12 +145,19 @@ public class MainActivity extends Activity implements IReporter {
     private void runExploit() {
         try {
             int rc = ExploitRunner.run(this, this);
-            if (rc == 0) {
+            if (rc == 0 || rc == 10) {
                 report("\nMatePadRoot: SUCCESS\n");
-                mMain.post(() -> {
-                    Toast.makeText(this, "MatePadRoot: SUCCESS", Toast.LENGTH_LONG).show();
-                    openKernelSU();
-                });
+                if (rc == 10) {
+                    report("[*] KernelSU soft reboot triggered; waiting for userspace restart\n");
+                    mMain.post(() -> Toast.makeText(this,
+                            "MatePadRoot: SUCCESS - soft rebooting KernelSU",
+                            Toast.LENGTH_LONG).show());
+                } else {
+                    mMain.post(() -> {
+                        Toast.makeText(this, "MatePadRoot: SUCCESS", Toast.LENGTH_LONG).show();
+                        openKernelSU();
+                    });
+                }
             } else {
                 String msg = rc == 2 ? "MatePadRoot: Error - setup failed"
                         : "MatePadRoot: Error - failed to patch files";
