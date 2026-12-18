@@ -129,7 +129,7 @@ static bool ksu_is_manager_cmdline(void)
 	unsigned long arg_start;
 	unsigned long arg_end;
 	unsigned long len;
-	char buf[64];
+	char buf[256];
 
 	if (!mm)
 		return false;
@@ -155,6 +155,18 @@ static bool ksu_is_manager_cmdline(void)
 		return true;
 	if (strncmp(buf, KSU_MANAGER_PKG_NAME ":",
 		    sizeof(KSU_MANAGER_PKG_NAME)) == 0)
+		return true;
+
+	/*
+	 * KernelSU Manager's root shell helper is its APK native library:
+	 * /data/app/.../me.weishu.kernelsu-.../lib/arm64/libksud.so debug su
+	 * Recognize it before the app process makes its first JNI call, otherwise
+	 * KsuCli.SHELL is created while the manager UID is still unbound and the
+	 * first Manager launch after module load falls back to a non-root shell
+	 * ("grant_root_failed") until the app is restarted.
+	 */
+	if (strstr(buf, "/me.weishu.kernelsu-") != NULL &&
+	    strstr(buf, "/libksud.so") != NULL)
 		return true;
 
 	return false;

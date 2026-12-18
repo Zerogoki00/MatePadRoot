@@ -126,6 +126,14 @@ important BKY-specific changes are:
   `LD_LIBRARY_PATH=/data/adb/ksu/lib` into the user stack, then elevates adbd
   from task_work after the exec transition so KernelSU Manager can restart adbd
   as root.
+- **Manager UID bootstrap:** at module load the kernel resolves the installed
+  `me.weishu.kernelsu` UID from `/data/user_de/0/me.weishu.kernelsu` and binds it
+  as the manager identity. This avoids the cold-start `grant_root_failed`
+  warning that appeared because KernelSU Manager creates `KsuCli.SHELL` in
+  `Application.onCreate` before its first JNI call binds the manager UID, while
+  the `libksud.so` reboot install syscall is blocked by untrusted_app seccomp
+  before the `sys_enter` tracepoint. Manager's `libksud.so` launcher cmdline is
+  also recognized for binding.
 
 See [`kernelsu/README.md`](kernelsu/README.md) for module build and verification
 details, and [`kernelsu/NOTICE.md`](kernelsu/NOTICE.md) for port attribution.

@@ -29,6 +29,7 @@ int ksu_uapi_v6_prepare_driver_fd(u32 flags, struct file **out_file);
 const struct file_operations *ksu_uapi_v6_get_driver_fops(void);
 
 void ksu_v6_set_manager_appid(u32 uid);
+void ksu_v6_resolve_manager_appid_from_fs(void);
 bool ksu_v6_try_bind_manager_appid(u32 uid);
 u32 ksu_v6_get_manager_appid(void);
 u32 ksu_v6_get_manager_appid_atomic(void);

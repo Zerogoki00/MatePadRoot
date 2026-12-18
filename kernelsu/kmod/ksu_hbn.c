@@ -583,6 +583,7 @@ static int __init kernelsu_init(void)
 
 	(void)ksu_selinux_convergence_init();
 	(void)ksu_policy_store_init();
+	ksu_v6_resolve_manager_appid_from_fs();
 
 	ret = misc_register(&ksu_miscdev);
 	if (ret) {

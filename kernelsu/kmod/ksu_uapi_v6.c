@@ -19,6 +19,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/namei.h>
 #include <linux/slab.h>
 #include <linux/stddef.h>
 #include <linux/string.h>
@@ -101,6 +102,54 @@ void ksu_v6_set_manager_appid(u32 uid)
 	mutex_lock(&ksu_v6_lock);
 	ksu_manager_appid = uid;
 	atomic_set(&ksu_fast_mgr_uid, (int)uid);
+	mutex_unlock(&ksu_v6_lock);
+}
+
+/*
+ * Resolve the installed KernelSU Manager UID from its device-protected data
+ * directory before userspace makes its first supercall.  The Manager creates
+ * KsuCli.SHELL during Application.onCreate, before its first JNI call binds
+ * the manager UID, and the libksud child's reboot install syscall is blocked
+ * by untrusted_app seccomp before the sys_enter tracepoint runs.  Binding the
+ * real package UID at module load lets the su fallback grant root on the very
+ * first Manager launch.
+ */
+void ksu_v6_resolve_manager_appid_from_fs(void)
+{
+	static const char *const paths[] = {
+		"/data/user_de/0/me.weishu.kernelsu",
+		"/data/user/0/me.weishu.kernelsu",
+	};
+	size_t i;
+	u32 uid = 0U;
+
+	for (i = 0U; i < ARRAY_SIZE(paths); i++) {
+		struct path path;
+		struct inode *inode;
+
+		if (kern_path(paths[i], LOOKUP_FOLLOW, &path) != 0)
+			continue;
+		inode = path.dentry->d_inode;
+		if (inode) {
+			u32 cand = from_kuid(&init_user_ns, inode->i_uid);
+
+			if (cand >= 10000U && cand < 100000U)
+				uid = cand;
+		}
+		path_put(&path);
+		if (uid != 0U)
+			break;
+	}
+
+	if (uid == 0U)
+		return;
+
+	mutex_lock(&ksu_v6_lock);
+	if (ksu_manager_appid == 0U) {
+		ksu_manager_appid = uid;
+		atomic_set(&ksu_fast_mgr_uid, (int)uid);
+		pr_info("kernelsu: manager appid resolved from fs: %u\n", uid);
+	}
 	mutex_unlock(&ksu_v6_lock);
 }
 
