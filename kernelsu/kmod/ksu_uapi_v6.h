@@ -86,7 +86,7 @@ extern "C" {
 #define KSU_EVENT_POST_FS_DATA		1U
 #define KSU_EVENT_BOOT_COMPLETED	2U
 #define KSU_EVENT_MODULE_MOUNTED	3U
-#define KSU_EVENT_LATE_LOAD		4U
+#define KSU_EVENT_SERVICES		4U
 
 /*
  * App Profile Constants
@@ -174,8 +174,8 @@ struct ksu_uid_should_umount_cmd {
 };
 
 /*
- * 7. GET_MANAGER_APPID (0xc0004b0a)
- * Basis: KernelSU uapi 6 command table number 10 (0x0a), read and write 4 bytes u32 appid
+ * 7. GET_MANAGER_APPID (0x80004b0a)
+ * Basis: KernelSU uapi 6/7 command table number 10 (0x0a), read 4 bytes u32 appid
  */
 struct ksu_get_manager_appid_cmd {
 	ksu_u32_t appid;
@@ -347,7 +347,7 @@ struct ksu_check_fastbootd_cmd {
 #define KSU_IOCTL_GET_DENY_LIST_LEGACY	_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x07, 0)
 #define KSU_IOCTL_UID_GRANTED_ROOT	_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x08, 0)
 #define KSU_IOCTL_UID_SHOULD_UMOUNT	_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x09, 0)
-#define KSU_IOCTL_GET_MANAGER_APPID	_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x0a, 0)
+#define KSU_IOCTL_GET_MANAGER_APPID	_IOC(_IOC_READ, KSU_IOCTL_MAGIC, 0x0a, 0)
 #define KSU_IOCTL_GET_APP_PROFILE	_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x0b, 0)
 #define KSU_IOCTL_SET_APP_PROFILE	_IOC(_IOC_WRITE, KSU_IOCTL_MAGIC, 0x0c, 0)
 #define KSU_IOCTL_GET_FEATURE		_IOC(_IOC_READ | _IOC_WRITE, KSU_IOCTL_MAGIC, 0x0d, 0)

@@ -89,6 +89,7 @@ static u64 ksu_feature_kernel_umount;
 static u64 ksu_feature_enhanced_sec;
 static u64 ksu_feature_shell_adb_only;
 static u32 ksu_event_flags;
+static bool ksu_services_started;
 static u32 ksu_manager_appid;
 static atomic_t ksu_fast_mgr_uid = ATOMIC_INIT(0);
 static u32 ksu_matepad_appid;
@@ -545,6 +546,7 @@ static long ksu_drv_unlocked_ioctl(struct file *file, unsigned int cmd,
 		return ksu_handle_get_info(uarg, true);
 	case KSU_IOCTL_REPORT_EVENT: {
 		struct ksu_report_event_cmd ev;
+		int ret = 0;
 
 		if (!ksu_v6_caller_is_admin())
 			return -EPERM;
@@ -553,8 +555,28 @@ static long ksu_drv_unlocked_ioctl(struct file *file, unsigned int cmd,
 		mutex_lock(&ksu_v6_lock);
 		if (ev.event > 0U && ev.event < 32U)
 			ksu_event_flags |= (1U << ev.event);
+		switch (ev.event) {
+		case KSU_EVENT_POST_FS_DATA:
+			/* Reset for emulated soft reboot so service.sh runs again. */
+			ksu_services_started = false;
+			break;
+		case KSU_EVENT_SERVICES:
+			/*
+			 * ksud executes module service.sh scripts only when
+			 * report_services() returns true (ioctl result 1).
+			 * Return 1 on the first report after each post-fs-data
+			 * stage and 0 for duplicate reports, matching upstream.
+			 */
+			if (!ksu_services_started) {
+				ksu_services_started = true;
+				ret = 1;
+			}
+			break;
+		default:
+			break;
+		}
 		mutex_unlock(&ksu_v6_lock);
-		return 0;
+		return ret;
 	}
 	case KSU_IOCTL_SET_SEPOLICY: {
 		struct ksu_set_sepolicy_cmd sep;

@@ -25,6 +25,13 @@ Port of the HBN-AL10 KernelSU-style LKM to HUAWEI BKY-W09
   daemon in the Manager root-shell process group, which gets killed after
   `stop` and before `post-fs-data`/`start`, leaving zygote stopped at the boot
   animation.
+- Implements upstream `REPORT_EVENT` semantics for `EVENT_SERVICES`: the
+  first report after each post-fs-data stage returns 1 (so `ksud services`
+  executes module `service.sh` scripts), duplicate reports return 0, and
+  `EVENT_POST_FS_DATA` resets the state for emulated soft reboot.
+- Exposes `GET_MANAGER_APPID` at the official ioctl encoding
+  `_IOC(_IOC_READ, 'K', 10, 0)` (`0x80004b0a`) so Zygisk Next and the Manager
+  can query the bound manager UID.
 - Verified BKY ABI offsets: `task_struct.cred=0xa30`, `real_cred=0xa28`,
   `comm=0xa40`, `mm=0x798`, `files=0xa60`, `task_works=0xad0`,
   `alloc_lock=0xb08`, `sizeof(task_struct)=0x12c0`, `struct module=0x380`.

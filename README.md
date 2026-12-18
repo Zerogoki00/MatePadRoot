@@ -114,6 +114,11 @@ important BKY-specific changes are:
   `-EOPNOTSUPP`, causing `ksud` to use `setpgid()` instead. This keeps the soft
   restart daemon in its own process group so it survives the userspace stop/start
   cycle.
+- **Module event compatibility:** `KSU_IOCTL_REPORT_EVENT` follows upstream
+  `EVENT_SERVICES` semantics (first report returns 1 and resets on
+  `EVENT_POST_FS_DATA`), so `ksud services` executes module `service.sh` scripts
+  after a soft restart. `KSU_IOCTL_GET_MANAGER_APPID` uses the official
+  `_IOC(_IOC_READ, 'K', 10, 0)` encoding expected by Zygisk Next and the Manager.
 
 See [`kernelsu/README.md`](kernelsu/README.md) for module build and verification
 details, and [`kernelsu/NOTICE.md`](kernelsu/NOTICE.md) for port attribution.
