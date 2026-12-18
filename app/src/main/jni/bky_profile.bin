@@ -1,0 +1,139 @@
+{
+  "schema_version": 4,
+  "release": "5.10.43",
+  "devices": null,
+  "kernel": {
+    "image_base": "0xffffffc010000000",
+    "symbols": {
+      "init_task": "0x3800300",
+      "init_cred": "0x3688d10",
+      "root_task_group": "0x38a1700",
+      "empty_zero_page": "0x389d000",
+      "selinux_state": "0x3a48de8",
+      "selinux_blob_sizes": "0x2422690",
+      "security_hook_heads": "0x2422898",
+      "nf_logger": "0x326ce78",
+      "loggers_0_1": "0x326cdb0",
+      "boot_id": "0x3a60aa4",
+      "sig_enforce": "0x3620028",
+      "panic_on_warn": "0x326521c",
+      "root_user": "0x32883c0",
+      "init_user_ns": "0x37f1868",
+      "init_ucounts": null,
+      "init_groups": "0x32883b8"
+    },
+    "struct": {
+      "task": {
+        "prio": 300,
+        "normal_prio": 308,
+        "sched_task_group": 1016,
+        "pi_lock": null,
+        "pi_waiters": null,
+        "pi_top_task": null,
+        "pi_blocked_on": null,
+        "pid": null,
+        "tgid": null,
+        "atomic_flags": null,
+        "real_cred": 2600,
+        "cred": 2608,
+        "comm": 2624,
+        "tasks": null,
+        "seccomp": 2792
+      },
+      "cred": {
+        "copy_size": 168,
+        "usage": {
+          "offset": 0,
+          "size": 4,
+          "value": 256
+        },
+        "uid": 4,
+        "security": 120,
+        "security_sid": 4,
+        "caps": {
+          "offset": 40,
+          "count": 5,
+          "mask": "0x1ffffffffff"
+        },
+        "refs": {
+          "user": {
+            "offset": 128,
+            "image": "0xffffffc0832883c0"
+          },
+          "user_ns": {
+            "offset": 136,
+            "image": "0xffffffc0837f1868"
+          },
+          "ucounts": null,
+          "group_info": {
+            "offset": 144,
+            "image": "0xffffffc0832883b8"
+          }
+        }
+      },
+      "waiter": {
+        "shape": "compact",
+        "pi_tree": null,
+        "task": null,
+        "lock": null,
+        "wake_state": null
+      },
+      "rt_mutex": {
+        "size": null
+      },
+      "selinux_state": {
+        "enforcing": 0,
+        "initialized": 2
+      }
+    },
+    "heap": {
+      "stride": null,
+      "collisions": 8
+    },
+    "dirtyfrag": "unknown",
+    "kdp": false
+  },
+  "ghostlock": {
+    "syscall": "select_stack",
+    "carrier": null,
+    "anchor": null,
+    "syscalls": {
+      "select_stack": {
+        "native": {
+          "waiter_shift": -2
+        },
+        "compat": null
+      },
+      "sigreturn": null,
+      "multicast_waiter": null,
+      "tcp_zerocopy": null
+    },
+    "module": null,
+    "execution": null
+  },
+  "timer": {
+    "trigger": "core_state",
+    "match_bits": 21,
+    "sites": {
+      "timer": {
+        "offset": "0x3c0ca0"
+      },
+      "task_alloc": {
+        "low_bits": "0x131fe8"
+      }
+    },
+    "object_size": 296,
+    "task_alloc_size": 4800,
+    "node_offset": 136,
+    "cred": {
+      "request_size": 176,
+      "alloc_size": 192
+    },
+    "trace": {
+      "gfp": {
+        "offset": 20,
+        "size": 4
+      }
+    }
+  }
+}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           

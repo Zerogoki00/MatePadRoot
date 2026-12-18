@@ -1,32 +1,20 @@
-# Gradle build artifacts
-.classpath
-.project
-.settings/
+# Gradle / Android build artifacts
 .gradle/
-*.iml
-.idea/
 build/
 app/build/
 app/.cxx/
-
-# local settings
 local.properties
 signing.properties
 keystore.jks
+*.iml
+.idea/
 .DS_Store
 
-# LKM build artifacts
-lkm/*.cmd
-lkm/*.o.d
-lkm/*.o
-lkm/*.mod
-lkm/*.mod.c
-lkm/*.lto.o
-lkm/*.lds
-lkm/modules.order
-lkm/Module.symvers
-
-# Generated binaries
-out/
+# Generated native payload binaries
 app/src/main/jni/splicehelper
-app/src/main/jni/ko/*.ko
+app/src/main/jni/launcher
+app/src/main/jni/tiny_rshd
+
+# Python cache
+__pycache__/
+*.pyc

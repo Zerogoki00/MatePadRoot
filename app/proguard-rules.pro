@@ -1,1 +1,1 @@
--keep class df.root.IReporter { *; }
+-keep class com.matepad.root.IReporter { *; }
