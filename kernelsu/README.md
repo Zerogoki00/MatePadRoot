@@ -15,6 +15,12 @@ Port of the HBN-AL10 KernelSU-style LKM to HUAWEI BKY-W09
   init/toolbox/zygote/system_server; all-ones fallback) and restores
   `selinux_state.avc` to native `selinux_avc`.
 - Grants root through `prepare_creds()` / `commit_creds()` (HKIP-safe).
+- Returns `-EOPNOTSUPP` for `KSU_IOCTL_SET_INIT_PGRP` without changing
+  credentials: `ksud` then falls back to `setpgid(0, 0)`.  This is required
+  for KernelSU "Soft restart": claiming success here leaves the soft-reboot
+  daemon in the Manager root-shell process group, which gets killed after
+  `stop` and before `post-fs-data`/`start`, leaving zygote stopped at the boot
+  animation.
 - Verified BKY ABI offsets: `task_struct.cred=0xa30`, `real_cred=0xa28`,
   `comm=0xa40`, `mm=0x798`, `files=0xa60`, `task_works=0xad0`,
   `alloc_lock=0xb08`, `sizeof(task_struct)=0x12c0`, `struct module=0x380`.

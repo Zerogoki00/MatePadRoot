@@ -609,9 +609,21 @@ static long ksu_drv_unlocked_ioctl(struct file *file, unsigned int cmd,
 			return -EFAULT;
 		return 0;
 	}
+	case KSU_IOCTL_SET_INIT_PGRP:
+		if (!ksu_v6_caller_is_admin())
+			return -EPERM;
+		/*
+		 * Do not pretend success: the module does not call change_pid() to
+		 * move the caller into init's process group.  ksud's daemonize path
+		 * treats success as "already detached" and skips setpgid(0, 0), so
+		 * the soft-reboot daemon stays in the Manager root-shell process
+		 * group and is killed when the shell closes (leaving zygote stopped
+		 * at the boot animation).  Returning EOPNOTSUPP makes ksud fall back
+		 * to setpgid(0, 0), giving the daemon its own process group.
+		 */
+		return -EOPNOTSUPP;
 	case KSU_IOCTL_NUKE_EXT4_SYSFS:
 	case KSU_IOCTL_ADD_TRY_UMOUNT:
-	case KSU_IOCTL_SET_INIT_PGRP:
 	case KSU_IOCTL_LATE_LOAD_COMPLETE:
 	case KSU_IOCTL_COMPAT_BATCH_V16:
 		if (!ksu_v6_caller_is_admin())
