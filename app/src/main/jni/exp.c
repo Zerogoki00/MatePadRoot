@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,8 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <sys/prctl.h>
+#include <sys/xattr.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include "aes256.h"
@@ -24,6 +27,15 @@ static int      g_sender_port;
 static uint32_t g_spi;
 static uint8_t  g_aes_key[32];
 static uint32_t g_seq = 1;
+
+#define KSU_PRCTL_OPTION	0xDEADBEEFU
+#define KSU_PRCTL_CMD_GRANT_ROOT 0U
+
+static int  g_prefs_only = 0;
+static int  g_auto_soft_reboot = -1;
+static char g_ksu_prefs_path[256];
+static int  g_ksu_uid = -1;
+
 struct PatchRestore {
     const char *lib;
     uint64_t    tramp_aligned;
@@ -184,6 +196,223 @@ static char *pad16(const char *data, size_t len, size_t *out_len) {
     return buf;
 }
 
+/* ---- root bridge + KernelSU preference application ---- */
+
+static int write_all_fd(int fd, const char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        buf += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+/*
+ * Ask the KernelSU LKM to bind this app UID and grant root to this process.
+ * The module recognizes the libmatepadroot.so cmdline, binds the app UID, and
+ * therefore also authorizes later `su` calls from this app.  The loop covers
+ * the small window between exploit() returning and the init hook's
+ * finit_module() finishing.
+ */
+static int acquire_root_bridge(void) {
+    for (int i = 0; i < 40; i++) {
+        uint32_t reply = 0;
+        (void)prctl((int)KSU_PRCTL_OPTION, (unsigned long)KSU_PRCTL_CMD_GRANT_ROOT,
+                    0UL, 0UL, (unsigned long)&reply);
+        if (reply == KSU_PRCTL_OPTION) {
+            printf("root bridge ready (uid=%d)\n", getuid());
+            return 0;
+        }
+        usleep(250000);
+    }
+    printf("root bridge unavailable (module not ready or app not authorized)\n");
+    return -1;
+}
+
+static int enter_init_mount_ns(void) {
+    int fd = open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        printf("init mount namespace open failed: %s\n", strerror(errno));
+        return -1;
+    }
+    int rc = setns(fd, CLONE_NEWNS);
+    int saved = errno;
+    close(fd);
+    if (rc == 0) {
+        printf("entered init mount namespace\n");
+        return 0;
+    }
+    printf("init mount namespace setns failed: %s\n", strerror(saved));
+    errno = saved;
+    return -1;
+}
+
+static int read_selinux_ctx(const char *path, char *ctx, size_t ctx_sz) {
+    ssize_t n = getxattr(path, "security.selinux", ctx, ctx_sz - 1);
+    if (n <= 0) return -1;
+    if ((size_t)n >= ctx_sz) n = (ssize_t)(ctx_sz - 1);
+    ctx[n] = '\0';
+    /* xattr value is NUL-terminated; trim any trailing NUL for setxattr. */
+    while (n > 0 && ctx[n - 1] == '\0') {
+        ctx[--n] = '\0';
+    }
+    return n > 0 ? 0 : -1;
+}
+
+static void stop_ksu_manager(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            (void)dup2(dn, STDOUT_FILENO);
+            (void)dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        execl("/system/bin/am", "am", "force-stop", "me.weishu.kernelsu",
+              (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int st = 0;
+        TEMP_FAILURE_RETRY(waitpid(pid, &st, 0));
+    }
+}
+
+static int apply_ksu_soft_reboot_pref(void) {
+    if (g_auto_soft_reboot < 0) {
+        printf("KernelSU soft_reboot preference: unchanged\n");
+        return 0;
+    }
+    if (!g_ksu_prefs_path[0] || g_ksu_uid <= 0) {
+        printf("KernelSU soft_reboot preference: skipped (KernelSU Manager data unavailable)\n");
+        return 0;
+    }
+
+    /* Make sure a running Manager reloads the modified SharedPreferences XML. */
+    stop_ksu_manager();
+
+    const char *val = g_auto_soft_reboot ? "true" : "false";
+    char out[32768];
+    size_t out_len = 0;
+    int existed = 0;
+
+    int rfd = open(g_ksu_prefs_path, O_RDONLY);
+    if (rfd >= 0) {
+        char in[16384];
+        ssize_t n = read(rfd, in, sizeof(in) - 1);
+        close(rfd);
+        if (n > 0) {
+            in[n] = '\0';
+            existed = 1;
+            char *p = strstr(in, "name=\"soft_reboot\"");
+            int replaced = 0;
+            if (p) {
+                char *v = strstr(p, "value=\"");
+                if (v && v < in + n) {
+                    v += 7; /* value=" */
+                    char *q = memchr(v, '"', (size_t)(in + n - v));
+                    if (q) {
+                        size_t prefix = (size_t)(v - in);
+                        size_t suffix = (size_t)(in + n - q);
+                        if (prefix + strlen(val) + suffix < sizeof(out)) {
+                            memcpy(out, in, prefix);
+                            memcpy(out + prefix, val, strlen(val));
+                            memcpy(out + prefix + strlen(val), q, suffix);
+                            out_len = prefix + strlen(val) + suffix;
+                            out[out_len] = '\0';
+                            replaced = 1;
+                        }
+                    }
+                }
+            }
+            if (!replaced) {
+                char *m = strstr(in, "</map>");
+                if (m) {
+                    char line[128];
+                    int ll = snprintf(line, sizeof(line),
+                                      "    <boolean name=\"soft_reboot\" value=\"%s\" />\n",
+                                      val);
+                    size_t before = (size_t)(m - in);
+                    size_t after = (size_t)(in + n - m);
+                    if (ll > 0 && before + (size_t)ll + after < sizeof(out)) {
+                        memcpy(out, in, before);
+                        memcpy(out + before, line, (size_t)ll);
+                        memcpy(out + before + ll, m, after);
+                        out_len = before + (size_t)ll + after;
+                        out[out_len] = '\0';
+                        replaced = 1;
+                    }
+                }
+            }
+            if (!replaced) existed = 0; /* rewrite as fresh XML */
+        }
+    }
+
+    if (!existed) {
+        snprintf(out, sizeof(out),
+                 "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n"
+                 "<map>\n"
+                 "    <boolean name=\"soft_reboot\" value=\"%s\" />\n"
+                 "</map>\n", val);
+        out_len = strlen(out);
+    }
+
+    /* Ensure the shared_prefs directory exists for the first Manager launch. */
+    char dir[256], data_dir[256];
+    snprintf(dir, sizeof(dir), "%s", g_ksu_prefs_path);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = '\0';
+    snprintf(data_dir, sizeof(data_dir), "%s", dir);
+    slash = strrchr(data_dir, '/');
+    if (slash) *slash = '\0';
+
+    int made_dir = 0;
+    if (mkdir(dir, 0770) == 0) made_dir = 1;
+
+    int wfd = open(g_ksu_prefs_path, O_WRONLY | O_CREAT | O_TRUNC, 0660);
+    if (wfd < 0) {
+        printf("KernelSU soft_reboot preference: open %s failed: %s\n",
+               g_ksu_prefs_path, strerror(errno));
+        return -1;
+    }
+    if (write_all_fd(wfd, out, out_len) != 0) {
+        printf("KernelSU soft_reboot preference: write failed: %s\n", strerror(errno));
+        close(wfd);
+        return -1;
+    }
+    close(wfd);
+
+    if (!existed || made_dir) {
+        char ctx[256];
+        int have_ctx = read_selinux_ctx(data_dir, ctx, sizeof(ctx)) == 0;
+        if (made_dir) {
+            (void)chown(dir, (uid_t)g_ksu_uid, (gid_t)g_ksu_uid);
+            (void)chmod(dir, 0770);
+            if (have_ctx)
+                (void)setxattr(dir, "security.selinux", ctx, strlen(ctx), 0);
+        }
+        if (!existed) {
+            (void)chown(g_ksu_prefs_path, (uid_t)g_ksu_uid, (gid_t)g_ksu_uid);
+            (void)chmod(g_ksu_prefs_path, 0660);
+            if (have_ctx)
+                (void)setxattr(g_ksu_prefs_path, "security.selinux", ctx,
+                               strlen(ctx), 0);
+        }
+    }
+
+    /* Drop a stale SharedPreferences .bak so Android cannot restore old XML. */
+    char bak[300];
+    snprintf(bak, sizeof(bak), "%s.bak", g_ksu_prefs_path);
+    (void)unlink(bak);
+
+    printf("KernelSU soft_reboot preference -> %s\n", val);
+    return 0;
+}
+
 int find_hook_target(const char *lib, const char *sym,
                      uint64_t *hook, uint64_t *payload, uint32_t *first_insn,
                      size_t shellcode_size);
@@ -273,7 +502,10 @@ static int hex_to_bytes(const char *hex, uint8_t *out, size_t len) {
 
 static void usage(const char *argv0) {
     fprintf(stderr,
-            "usage: %s --encap-port N --sender-port N --spi N --aes-key HEX\n", argv0);
+            "usage: %s --encap-port N --sender-port N --spi N --aes-key HEX\n"
+            "       [--auto-soft-reboot 0|1 --ksu-prefs PATH --ksu-uid UID]\n"
+            "       %s --prefs-only [--auto-soft-reboot 0|1 --ksu-prefs PATH --ksu-uid UID]\n",
+            argv0, argv0);
 }
 
 static int setup(int argc, char **argv) {
@@ -292,7 +524,20 @@ static int setup(int argc, char **argv) {
             spi = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "--aes-key") && i + 1 < argc)
             have_aes = hex_to_bytes(argv[++i], aes_key, sizeof(aes_key)) == 0;
+        else if (!strcmp(a, "--prefs-only"))
+            g_prefs_only = 1;
+        else if (!strcmp(a, "--auto-soft-reboot") && i + 1 < argc) {
+            const char *v = argv[++i];
+            g_auto_soft_reboot = (v[0] == '1' || v[0] == 't' || v[0] == 'T') ? 1 : 0;
+        } else if (!strcmp(a, "--ksu-prefs") && i + 1 < argc)
+            snprintf(g_ksu_prefs_path, sizeof(g_ksu_prefs_path), "%s", argv[++i]);
+        else if (!strcmp(a, "--ksu-uid") && i + 1 < argc)
+            g_ksu_uid = atoi(argv[++i]);
         else { usage(argv[0]); return 2; }
+    }
+    if (g_prefs_only) {
+        printf("=== MatePadRoot (prefs-only) ===\n");
+        return 0;
     }
     if (!encap_port || !sender_port || !spi || !have_aes) {
         usage(argv[0]); return 2;
@@ -383,6 +628,20 @@ static int exploit(void) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (setup(argc, argv) != 0) return 2;
+
+    if (g_prefs_only) {
+        if (acquire_root_bridge() != 0)
+            return 3;
+        (void)enter_init_mount_ns();
+        return apply_ksu_soft_reboot_pref() == 0 ? 0 : 4;
+    }
+
     int rc = exploit();
+    if (rc == 0) {
+        if (acquire_root_bridge() == 0) {
+            (void)enter_init_mount_ns();
+            (void)apply_ksu_soft_reboot_pref();
+        }
+    }
     return rc;
 }

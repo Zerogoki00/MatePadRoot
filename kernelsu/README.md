@@ -15,6 +15,10 @@ Port of the HBN-AL10 KernelSU-style LKM to HUAWEI BKY-W09
   init/toolbox/zygote/system_server; all-ones fallback) and restores
   `selinux_state.avc` to native `selinux_avc`.
 - Grants root through `prepare_creds()` / `commit_creds()` (HKIP-safe).
+- Binds the first `com.matepad.root` UID seen from the native
+  `libmatepadroot.so` cmdline (same one-time binding model as the KernelSU
+  manager UID), allowing the MatePadRoot app's root bridge to apply KernelSU
+  preferences (e.g. `soft_reboot`) after a successful exploit.
 - Returns `-EOPNOTSUPP` for `KSU_IOCTL_SET_INIT_PGRP` without changing
   credentials: `ksud` then falls back to `setpgid(0, 0)`.  This is required
   for KernelSU "Soft restart": claiming success here leaves the soft-reboot

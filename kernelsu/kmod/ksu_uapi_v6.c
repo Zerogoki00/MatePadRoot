@@ -91,6 +91,8 @@ static u64 ksu_feature_shell_adb_only;
 static u32 ksu_event_flags;
 static u32 ksu_manager_appid;
 static atomic_t ksu_fast_mgr_uid = ATOMIC_INIT(0);
+static u32 ksu_matepad_appid;
+static atomic_t ksu_fast_matepad_uid = ATOMIC_INIT(0);
 static atomic_t ksu_fast_su_compat = ATOMIC_INIT(1);
 
 void ksu_v6_set_manager_appid(u32 uid)
@@ -139,6 +141,37 @@ u32 ksu_v6_get_manager_appid_atomic(void)
 	return (u32)atomic_read(&ksu_fast_mgr_uid);
 }
 
+/*
+ * MatePadRoot app UID binding for the native exploit's root bridge.  The
+ * exploit calls prctl(KSU_PRCTL_OPTION, KSU_PRCTL_CMD_GRANT_ROOT, ...) from
+ * its libmatepadroot.so process so the app can run `su` after the exploit to
+ * apply KernelSU preferences.  Like the manager identity, bind only the first
+ * matching app UID (>= 10000).
+ */
+bool ksu_v6_try_bind_matepad_appid(u32 uid)
+{
+	bool bound = false;
+
+	if (uid < 10000U)
+		return false;
+
+	mutex_lock(&ksu_v6_lock);
+	if (ksu_matepad_appid == 0U) {
+		ksu_matepad_appid = uid;
+		atomic_set(&ksu_fast_matepad_uid, (int)uid);
+		bound = true;
+	} else if (ksu_matepad_appid == uid) {
+		bound = true;
+	}
+	mutex_unlock(&ksu_v6_lock);
+	return bound;
+}
+
+u32 ksu_v6_get_matepad_appid_atomic(void)
+{
+	return (u32)atomic_read(&ksu_fast_matepad_uid);
+}
+
 bool ksu_v6_su_compat_enabled_atomic(void)
 {
 	return atomic_read(&ksu_fast_su_compat) != 0;
@@ -154,9 +187,15 @@ bool ksu_v6_is_privileged_uid(u32 uid)
 
 	mutex_lock(&ksu_v6_lock);
 	mgr = ksu_manager_appid;
-	mutex_unlock(&ksu_v6_lock);
-	if (mgr != 0U && uid == mgr)
+	if (mgr != 0U && uid == mgr) {
+		mutex_unlock(&ksu_v6_lock);
 		return true;
+	}
+	if (ksu_matepad_appid != 0U && uid == ksu_matepad_appid) {
+		mutex_unlock(&ksu_v6_lock);
+		return true;
+	}
+	mutex_unlock(&ksu_v6_lock);
 
 	mutex_lock(&ksu_allow_lock);
 	allowed = ksu_uid_allowed_locked(uid);

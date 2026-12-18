@@ -69,6 +69,7 @@ static_assert(offsetof(struct pt_regs, sp) == 0xf8,
 	      "struct pt_regs.sp offset mismatch for ARM64 ABI (0xf8)");
 
 #define KSU_MANAGER_PKG_NAME	"me.weishu.kernelsu"
+#define KSU_MATEPAD_PKG_NAME	"com.matepad.root"
 
 static char ksu_su_target_path[64] = "/data/adb/su";
 module_param_string(su_path, ksu_su_target_path, sizeof(ksu_su_target_path), 0600);
@@ -159,10 +160,50 @@ static bool ksu_is_manager_cmdline(void)
 	return false;
 }
 
+static bool ksu_is_matepad_cmdline(void)
+{
+	struct mm_struct *mm = READ_ONCE(current->mm);
+	unsigned long arg_start;
+	unsigned long arg_end;
+	unsigned long len;
+	char buf[192];
+
+	if (!mm)
+		return false;
+
+	spin_lock(&mm->arg_lock);
+	arg_start = mm->arg_start;
+	arg_end = mm->arg_end;
+	spin_unlock(&mm->arg_lock);
+
+	if (!arg_start || arg_end <= arg_start)
+		return false;
+
+	len = arg_end - arg_start;
+	if (len >= sizeof(buf))
+		len = sizeof(buf) - 1U;
+
+	memset(buf, 0, sizeof(buf));
+	if (copy_from_user(buf, (const void __user *)arg_start, len))
+		return false;
+	buf[sizeof(buf) - 1U] = '\0';
+
+	/* The native exploit process cmdline is
+	 * /data/app/.../com.matepad.root-.../lib/arm64/libmatepadroot.so ...
+	 * Require both the package directory and our binary name.
+	 */
+	return strstr(buf, KSU_MATEPAD_PKG_NAME) != NULL &&
+	       strstr(buf, "libmatepadroot.so") != NULL;
+}
+
 static bool ksu_caller_authorized(u32 uid, u32 euid)
 {
 	if (ksu_is_manager_cmdline()) {
 		if (uid == 0U || ksu_v6_try_bind_manager_appid(uid))
+			return true;
+	}
+	if (ksu_is_matepad_cmdline()) {
+		if (uid >= 10000U && ksu_v6_try_bind_matepad_appid(uid))
 			return true;
 	}
 	if (uid == 0U || euid == 0U || uid == 2000U)

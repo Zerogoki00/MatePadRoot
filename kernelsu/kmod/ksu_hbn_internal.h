@@ -32,6 +32,8 @@ void ksu_v6_set_manager_appid(u32 uid);
 bool ksu_v6_try_bind_manager_appid(u32 uid);
 u32 ksu_v6_get_manager_appid(void);
 u32 ksu_v6_get_manager_appid_atomic(void);
+bool ksu_v6_try_bind_matepad_appid(u32 uid);
+u32 ksu_v6_get_matepad_appid_atomic(void);
 bool ksu_v6_is_privileged_uid(u32 uid);
 bool ksu_v6_caller_is_admin(void);
 bool ksu_v6_su_compat_enabled_atomic(void);
