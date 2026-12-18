@@ -18,7 +18,7 @@ dumpstate_path:
 env_path:
     .asciz "PATH=/system/bin:/vendor/bin:/system/xbin"
 vendor_mod_path:
-    .asciz "/vendor/lib64/libstagefrighthw.so"
+    .asciz "/system/etc/NOTICE.txt"
 trace_marker_path:
     .asciz "/sys/kernel/tracing/trace_marker"
 tracing_on_path:

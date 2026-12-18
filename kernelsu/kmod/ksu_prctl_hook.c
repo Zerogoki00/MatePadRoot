@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * HUAWEI BKY-W09 (5.10.43) KernelSU identification and hypercall compatibility layer
+ * (ported from the HBN-AL10 LKM; offsets re-verified for BKY-W09).
+ *
+ * Architecture description:
+ * 1. The target kernel enables CONFIG_HKIP_EARLY_RODATA_PROTECTION=y and CONFIG_HKIP_XOM_CODE=y,
+ *    sys_call_table is located in .rodata and __arm64_sys_prctl is located in .text in EL2 Hypervisor
+ *    Stage-2 is permanently locked read-only, set_memory_rw returns -EINVAL for the kernel image area;
+ * 2. Therefore, the sys_enter Tracepoint that is natively enabled in the target kernel and exported with full symbols is used.
+ *    (tracepoint_probe_register) + current task task_work (TWA_RESUME) architecture:
+ *    - sys_enter probe in preempt_disable() context: zero-invasive read-only filtering,
+ *      99.99% of regular system calls are transmitted transparently without touching any registers or kernel tables;
+ *    - Only if prctl(0xDEADBEEF, ...) or reboot(0xDEADBEEF, 0xCAFEBABE, ...) is hit
+ *      Hold the module reference and deliver task_work to the current task queue;
+ *    - do_notify_resume -> task_work_run is completed in the sleepable process context before returning to user mode
+ *      Manager identification, version/flag writeback with anon_inode:[ksu_driver] fd install on demand.
+ */
+
+#include <linux/build_bug.h>
+#include <linux/compat.h>
+#include <linux/compiler.h>
+#include <linux/cred.h>
+#include <linux/errno.h>
+#include <linux/fdtable.h>
+#include <linux/file.h>
+#include <linux/kallsyms.h>
+#include <linux/kernel.h>
+#include <linux/mm.h>
+#include <linux/mm_types.h>
+#include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
+#include <linux/ptrace.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/stddef.h>
+#include <linux/string.h>
+#include <linux/tracepoint.h>
+#include <linux/types.h>
+#include <linux/uaccess.h>
+#include <linux/uidgid.h>
+#include <asm/cmpxchg.h>
+#include <asm/thread_info.h>
+
+#include "ksu_hbn_internal.h"
+#include "ksu_policy_store.h"
+#include "ksu_prctl_dispatch.h"
+#include "ksu_uapi_v6.h"
+
+/* Strong verification of real machine task_struct / mm_struct key offsets during compilation to prevent ABI drift */
+static_assert(offsetof(struct task_struct, mm) == 0x798,
+	      "struct task_struct.mm offset mismatch for BKY-W09 (0x798)");
+static_assert(offsetof(struct task_struct, files) == 0xa60,
+	      "struct task_struct.files offset mismatch for BKY-W09 (0xa60)");
+static_assert(offsetof(struct task_struct, task_works) == 0xad0,
+	      "struct task_struct.task_works offset mismatch for BKY-W09 (0xad0)");
+static_assert(offsetof(struct task_struct, alloc_lock) == 0xb08,
+	      "struct task_struct.alloc_lock offset mismatch for BKY-W09 (0xb08)");
+static_assert(offsetof(struct mm_struct, arg_lock) == 0x140,
+	      "struct mm_struct.arg_lock offset mismatch for BKY-W09 (0x140)");
+static_assert(offsetof(struct mm_struct, arg_start) == 0x190,
+	      "struct mm_struct.arg_start offset mismatch for BKY-W09 (0x190)");
+static_assert(offsetof(struct mm_struct, arg_end) == 0x198,
+	      "struct mm_struct.arg_end offset mismatch for BKY-W09 (0x198)");
+static_assert(offsetof(struct pt_regs, sp) == 0xf8,
+	      "struct pt_regs.sp offset mismatch for ARM64 ABI (0xf8)");
+
+#define KSU_MANAGER_PKG_NAME	"me.weishu.kernelsu"
+
+static char ksu_su_target_path[64] = "/data/adb/su";
+module_param_string(su_path, ksu_su_target_path, sizeof(ksu_su_target_path), 0600);
+
+static bool ksu_su_stat_redirect = true;
+module_param_named(su_stat_redirect, ksu_su_stat_redirect, bool, 0600);
+
+struct ksu_tw_req {
+	struct callback_head cb;
+	struct ksu_syscall_work_args args;
+};
+
+static struct tracepoint *ksu_sys_enter_tp;
+static struct callback_head *ksu_work_exited_sentinel;
+static bool ksu_tp_registered;
+static DEFINE_MUTEX(ksu_fd_install_lock);
+
+/*
+ * 4 cross-kernel module callback functions through function pointers use external links (non-static),
+ * Ensure Clang Cross-DSO CFI generates full .cfi_jt jump table with 64-bit typeid.
+ */
+void ksu_find_sys_enter_tp_cb(struct tracepoint *tp, void *priv);
+void ksu_sys_enter_probe(void *data, struct pt_regs *regs, long id);
+void ksu_tw_handler(struct callback_head *cb);
+int ksu_find_driver_fd_cb(const void *data, struct file *file, unsigned int fd);
+
+int ksu_find_driver_fd_cb(const void *data, struct file *file, unsigned int fd)
+{
+	(void)data;
+	if (file && file->f_op == ksu_uapi_v6_get_driver_fops())
+		return (int)(fd + 1U);
+	return 0;
+}
+
+static int ksu_ensure_driver_fd(bool cloexec)
+{
+	int found_plus_one;
+	int fd;
+
+	if (unlikely(!current->files))
+		return -EBADF;
+
+	mutex_lock(&ksu_fd_install_lock);
+	found_plus_one = iterate_fd(current->files, 0U, ksu_find_driver_fd_cb, NULL);
+	if (found_plus_one > 0) {
+		fd = found_plus_one - 1;
+	} else {
+		fd = ksu_uapi_v6_get_driver_fd(cloexec ? 1U : 0U);
+	}
+	mutex_unlock(&ksu_fd_install_lock);
+	return fd;
+}
+
+static bool ksu_is_manager_cmdline(void)
+{
+	struct mm_struct *mm = READ_ONCE(current->mm);
+	unsigned long arg_start;
+	unsigned long arg_end;
+	unsigned long len;
+	char buf[64];
+
+	if (!mm)
+		return false;
+
+	spin_lock(&mm->arg_lock);
+	arg_start = mm->arg_start;
+	arg_end = mm->arg_end;
+	spin_unlock(&mm->arg_lock);
+
+	if (!arg_start || arg_end <= arg_start)
+		return false;
+
+	len = arg_end - arg_start;
+	if (len >= sizeof(buf))
+		len = sizeof(buf) - 1U;
+
+	memset(buf, 0, sizeof(buf));
+	if (copy_from_user(buf, (const void __user *)arg_start, len))
+		return false;
+	buf[sizeof(buf) - 1U] = '\0';
+
+	if (strcmp(buf, KSU_MANAGER_PKG_NAME) == 0)
+		return true;
+	if (strncmp(buf, KSU_MANAGER_PKG_NAME ":",
+		    sizeof(KSU_MANAGER_PKG_NAME)) == 0)
+		return true;
+
+	return false;
+}
+
+static bool ksu_caller_authorized(u32 uid, u32 euid)
+{
+	if (ksu_is_manager_cmdline()) {
+		if (uid == 0U || ksu_v6_try_bind_manager_appid(uid))
+			return true;
+	}
+	if (uid == 0U || euid == 0U || uid == 2000U)
+		return true;
+	return ksu_v6_is_privileged_uid(uid);
+}
+
+static void ksu_reply_magic_ok(u64 arg4)
+{
+	u32 ok = KSU_PRCTL_OPTION;
+
+	if (arg4)
+		(void)copy_to_user((void __user *)(uintptr_t)arg4, &ok,
+				   sizeof(ok));
+}
+
+static void ksu_handle_prctl_work(const struct ksu_syscall_work_args *args,
+				  u32 uid, u32 euid)
+{
+	void __user *p2 = (void __user *)(uintptr_t)args->arg2;
+	void __user *p3 = (void __user *)(uintptr_t)args->arg3;
+
+	switch (args->cmd) {
+	case KSU_PRCTL_CMD_GET_VERSION: {
+		/*
+		 * Alignment libkernelsu.so @ 0x5498..0x54d8:
+		 * arg2 = &version (u32), arg3 = &flags (u32), arg4 = &reply
+		 */
+		u32 ver = KSU_KERNEL_VER_CODE;
+		u32 flags = KSU_GET_INFO_FLAG_LKM |
+			    KSU_GET_INFO_FLAG_LATE_LOAD;
+
+		if (ksu_v6_caller_is_admin())
+			flags |= KSU_GET_INFO_FLAG_MANAGER;
+
+		if (p2 && copy_to_user(p2, &ver, sizeof(ver)))
+			return;
+		if (p3 && copy_to_user(p3, &flags, sizeof(flags)))
+			return;
+
+		/* Only install anon_inode:[ksu_driver] fd on demand for the administrator process, and other ordinary privilege escalation processes follow the original strategy of ioctl */
+		if (ksu_v6_caller_is_admin())
+			(void)ksu_ensure_driver_fd(true);
+		ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	case KSU_PRCTL_CMD_GET_FD: {
+		int fd = ksu_ensure_driver_fd(true);
+		s32 fd32 = (s32)fd;
+
+		if (fd >= 0 && p2 && !copy_to_user(p2, &fd32, sizeof(fd32)))
+			ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	case KSU_PRCTL_CMD_POLICY_CTL: {
+		struct ksu_hbn_policy_req req;
+		int rc;
+
+		/* Root or ADB shell only (uid=2000) Execute policy managed control via hypercall */
+		if (uid != 0U && euid != 0U && uid != 2000U)
+			break;
+		if (!p2 || copy_from_user(&req, p2, sizeof(req)))
+			return;
+		if (req.magic != KSU_HBN_MAGIC)
+			break;
+
+		switch (req.op) {
+		case KSU_POLICY_OP_STATUS:
+			rc = 0;
+			break;
+		case KSU_POLICY_OP_REBIND_ORIG:
+			rc = ksu_policy_store_rebind_orig((unsigned long)req.orig_addr);
+			break;
+		case KSU_POLICY_OP_RESTORE:
+			rc = ksu_policy_store_restore();
+			break;
+		case KSU_POLICY_OP_AVCBACK:
+			rc = ksu_policy_store_avcback();
+			break;
+		default:
+			rc = -EINVAL;
+			break;
+		}
+		if (rc != 0)
+			break;
+
+		ksu_policy_store_get_status(&req);
+		if (copy_to_user(p2, &req, sizeof(req)))
+			return;
+		ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	case KSU_PRCTL_CMD_GRANT_ROOT: {
+		char ctx_buf[KSU_HBN_SELINUX_CTX_LEN];
+
+		if (!ksu_v6_is_privileged_uid(uid) &&
+		    !ksu_v6_is_privileged_uid(euid))
+			break;
+		if (args->arg2 != 0ULL &&
+		    args->arg3 == KSU_PRCTL_GRANT_CTX_MAGIC) {
+			if (!p2 || copy_from_user(ctx_buf, p2, sizeof(ctx_buf)))
+				return;
+			if (!memchr(ctx_buf, '\0', sizeof(ctx_buf)) ||
+			    ctx_buf[0] == '\0')
+				break;
+			if (ksu_grant_current_root_ctx(ctx_buf) == 0)
+				ksu_reply_magic_ok(args->arg4);
+			break;
+		}
+		if (ksu_grant_current_root() == 0)
+			ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	case KSU_PRCTL_CMD_GET_ALLOW_LIST:
+	case KSU_PRCTL_CMD_GET_DENY_LIST: {
+		u32 tmp_uids[KSU_HBN_MAX_ALLOW_UIDS];
+		u32 cnt;
+
+		if (args->cmd == KSU_PRCTL_CMD_GET_ALLOW_LIST)
+			cnt = ksu_v6_copy_allow_uids(tmp_uids,
+						     KSU_HBN_MAX_ALLOW_UIDS);
+		else
+			cnt = ksu_v6_copy_deny_uids(tmp_uids,
+						    KSU_HBN_MAX_ALLOW_UIDS);
+
+		if (p2 && cnt > 0U &&
+		    copy_to_user(p2, tmp_uids, cnt * sizeof(u32)))
+			return;
+		if (p3 && copy_to_user(p3, &cnt, sizeof(cnt)))
+			return;
+		ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	case KSU_PRCTL_CMD_CHECK_SAFEMODE: {
+		u8 in_safe = 0U;
+
+		if (p2 && copy_to_user(p2, &in_safe, sizeof(in_safe)))
+			return;
+		ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	case KSU_PRCTL_CMD_GET_APP_PROFILE:
+		if (p2 && ksu_v6_handle_get_app_profile_user(p2) == 0)
+			ksu_reply_magic_ok(args->arg4);
+		break;
+	case KSU_PRCTL_CMD_SET_APP_PROFILE:
+		if (ksu_v6_caller_is_admin() && p2 &&
+		    ksu_v6_handle_set_app_profile_user(p2) == 0)
+			ksu_reply_magic_ok(args->arg4);
+		break;
+	case KSU_PRCTL_CMD_UID_GRANTED_ROOT: {
+		bool allowed;
+		u8 res;
+
+		mutex_lock(&ksu_allow_lock);
+		allowed = ksu_uid_allowed_locked((u32)args->arg2);
+		mutex_unlock(&ksu_allow_lock);
+		res = allowed ? 1U : 0U;
+
+		if (p3 && copy_to_user(p3, &res, sizeof(res)))
+			return;
+		ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	case KSU_PRCTL_CMD_UID_SHOULD_UMOUNT: {
+		u8 res = ksu_v6_uid_should_umount((u32)args->arg2) ? 1U : 0U;
+
+		if (p3 && copy_to_user(p3, &res, sizeof(res)))
+			return;
+		ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	case KSU_PRCTL_CMD_IS_SU_ENABLED: {
+		u8 res = ksu_v6_get_su_enabled() ? 1U : 0U;
+
+		if (p2 && copy_to_user(p2, &res, sizeof(res)))
+			return;
+		ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	case KSU_PRCTL_CMD_ENABLE_SU:
+		if (ksu_v6_caller_is_admin()) {
+			ksu_v6_set_su_enabled(args->arg2 != 0ULL);
+			ksu_reply_magic_ok(args->arg4);
+		}
+		break;
+	case KSU_PRCTL_CMD_GET_MANAGER_UID: {
+		u32 mgr_uid = ksu_v6_get_manager_appid();
+
+		if (p2 && copy_to_user(p2, &mgr_uid, sizeof(mgr_uid)))
+			return;
+		ksu_reply_magic_ok(args->arg4);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+/*
+ * task_work can sleep the process context execution body.
+ * KCFI signature is strictly aligned with real machines task_work_run: void (*)(struct callback_head *)
+ */
+void ksu_tw_handler(struct callback_head *cb)
+{
+	struct ksu_tw_req *tw = container_of(cb, struct ksu_tw_req, cb);
+	u32 uid = from_kuid(&init_user_ns, current_uid());
+	u32 euid = from_kuid(&init_user_ns, current_euid());
+
+	if (ksu_caller_authorized(uid, euid)) {
+		if (tw->args.kind == KSU_DISPATCH_PRCTL) {
+			ksu_handle_prctl_work(&tw->args, uid, euid);
+		} else if (tw->args.kind == KSU_DISPATCH_REBOOT_INSTALL_FD) {
+			int fd = ksu_ensure_driver_fd(false);
+			s32 fd32 = (s32)fd;
+
+			if (fd >= 0 && tw->args.arg3)
+				(void)copy_to_user(
+					(void __user *)(uintptr_t)tw->args.arg3,
+					&fd32, sizeof(fd32));
+		}
+	}
+
+	kfree(tw);
+	module_put(THIS_MODULE);
+}
+
+static int ksu_queue_current_task_work(struct callback_head *cb)
+{
+	struct callback_head *head;
+
+	do {
+		head = READ_ONCE(current->task_works);
+		if (unlikely(head == ksu_work_exited_sentinel))
+			return -ESRCH;
+		cb->next = head;
+	} while (cmpxchg(&current->task_works, head, cb) != head);
+
+	/* Set TIF_NOTIFY_RESUME to ensure that task_work_run is executed before this system call returns to user mode. */
+	set_thread_flag(TIF_NOTIFY_RESUME);
+	return 0;
+}
+
+static bool ksu_read_user_path_nofault(u64 user_addr, char *buf, size_t buf_sz)
+{
+	size_t n1;
+	size_t n2;
+
+	if (!user_addr || user_addr < 0x10000ULL || buf_sz < 4U)
+		return false;
+
+	n1 = (size_t)(PAGE_SIZE - (user_addr & ~PAGE_MASK));
+	if (n1 > buf_sz - 1U)
+		n1 = buf_sz - 1U;
+
+	if (copy_from_user_nofault(buf, (const void __user *)(uintptr_t)user_addr,
+				   n1) != 0)
+		return false;
+
+	if (memchr(buf, '\0', n1)) {
+		buf[buf_sz - 1U] = '\0';
+		return true;
+	}
+
+	n2 = (buf_sz - 1U) - n1;
+	if (n2 > 0U &&
+	    copy_from_user_nofault(buf + n1,
+				   (const void __user *)(uintptr_t)(user_addr + n1),
+				   n2) == 0) {
+		buf[buf_sz - 1U] = '\0';
+		return memchr(buf, '\0', buf_sz) != NULL;
+	}
+
+	return false;
+}
+
+/*
+ * Atomic context (preempt_disable/RCU read-side) execution for whitelist and manager processes
+ * sucompat path redirection; any copy failure will be allowed as it is without side effects.
+ */
+static void ksu_try_redirect_su_path(struct pt_regs *regs, long id)
+{
+	int path_reg_idx = -1;
+	u32 uid;
+	u32 euid;
+	char kbuf[128];
+	char target_snap[sizeof(ksu_su_target_path)];
+	size_t tlen;
+	size_t i;
+	u64 dst = 0ULL;
+
+	if (unlikely(!ksu_v6_su_compat_enabled_atomic()))
+		return;
+
+	if (likely(ksu_classify_sucompat_syscall(is_compat_task() ? 1 : 0, id,
+						 regs->regs,
+						 ksu_su_stat_redirect ? 1 : 0,
+						 &path_reg_idx) ==
+		   KSU_SUCOMPAT_NONE))
+		return;
+
+	if (unlikely(path_reg_idx < 0 || path_reg_idx >= 6))
+		return;
+
+	uid = from_kuid(&init_user_ns, current_uid());
+	euid = from_kuid(&init_user_ns, current_euid());
+	if (!ksu_uid_allowed_atomic(uid) &&
+	    (euid == uid || !ksu_uid_allowed_atomic(euid)))
+		return;
+
+	if (!ksu_read_user_path_nofault(regs->regs[path_reg_idx], kbuf,
+					sizeof(kbuf)))
+		return;
+
+	/* Read the module parameter snapshot byte by byte to prevent race truncation when sysfs concurrently writes su_path */
+	for (i = 0U; i < sizeof(target_snap) - 1U; i++) {
+		char ch = READ_ONCE(ksu_su_target_path[i]);
+
+		target_snap[i] = ch;
+		if (ch == '\0')
+			break;
+	}
+	target_snap[sizeof(target_snap) - 1U] = '\0';
+
+	if (!ksu_path_should_redirect(kbuf, sizeof(kbuf), target_snap))
+		return;
+
+	tlen = strnlen(target_snap, sizeof(target_snap) - 1U) + 1U;
+	if (unlikely(tlen <= 1U || tlen > sizeof(target_snap)))
+		return;
+
+	if (!ksu_pick_user_stack_slot(regs->sp, tlen, &dst))
+		return;
+
+	if (copy_to_user_nofault((void __user *)(uintptr_t)dst,
+				 target_snap, tlen) == 0)
+		regs->regs[path_reg_idx] = dst;
+}
+
+/*
+ * sys_enter tracepoint probe.
+ * Runs in preempt_disable() context, read-only filtering, zero blocking, and returns immediately if not hit.
+ * KCFI signature strictly aligned __traceiter_sys_enter: void (*)(void *, struct pt_regs *, long)
+ */
+void ksu_sys_enter_probe(void *data, struct pt_regs *regs, long id)
+{
+	struct ksu_syscall_work_args args;
+	struct ksu_tw_req *tw;
+
+	(void)data;
+	if (unlikely(!regs))
+		return;
+
+	if (likely(ksu_classify_sys_enter(is_compat_task() ? 1 : 0, id,
+					  regs->regs, &args) ==
+		   KSU_DISPATCH_PASSTHROUGH)) {
+		ksu_try_redirect_su_path(regs, id);
+		return;
+	}
+
+	if (unlikely(!try_module_get(THIS_MODULE)))
+		return;
+
+	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+	if (unlikely(!tw)) {
+		module_put(THIS_MODULE);
+		return;
+	}
+
+	tw->cb.func = ksu_tw_handler;
+	tw->args = args;
+
+	if (unlikely(ksu_queue_current_task_work(&tw->cb) != 0)) {
+		kfree(tw);
+		module_put(THIS_MODULE);
+	}
+}
+
+void ksu_find_sys_enter_tp_cb(struct tracepoint *tp, void *priv)
+{
+	struct tracepoint **out = (struct tracepoint **)priv;
+
+	if (tp && tp->name && strcmp(tp->name, "sys_enter") == 0)
+		*out = tp;
+}
+
+int ksu_prctl_hook_init(void)
+{
+	unsigned long sentinel_addr;
+	int ret;
+
+	sentinel_addr = kallsyms_lookup_name("work_exited");
+	if (!sentinel_addr) {
+		pr_err("kernelsu: kallsyms_lookup_name('work_exited') failed\n");
+		return -ENOENT;
+	}
+	ksu_work_exited_sentinel = (struct callback_head *)sentinel_addr;
+
+	ksu_sys_enter_tp = NULL;
+	for_each_kernel_tracepoint(ksu_find_sys_enter_tp_cb, &ksu_sys_enter_tp);
+	if (!ksu_sys_enter_tp) {
+		pr_err("kernelsu: sys_enter tracepoint not found\n");
+		return -ENOENT;
+	}
+
+	ret = tracepoint_probe_register(ksu_sys_enter_tp,
+					(void *)ksu_sys_enter_probe, NULL);
+	if (ret) {
+		pr_err("kernelsu: tracepoint_probe_register(sys_enter) failed: %d\n",
+		       ret);
+		ksu_sys_enter_tp = NULL;
+		return ret;
+	}
+
+	ksu_tp_registered = true;
+	pr_info("kernelsu: sys_enter tracepoint hook installed (tp=%px)\n",
+		ksu_sys_enter_tp);
+	return 0;
+}
+
+void ksu_prctl_hook_exit(void)
+{
+	if (ksu_tp_registered && ksu_sys_enter_tp) {
+		tracepoint_probe_unregister(ksu_sys_enter_tp,
+					    (void *)ksu_sys_enter_probe, NULL);
+		/* Wait for the RCU grace period to expire and ensure that no probes are executing before unloading the code segment */
+		synchronize_rcu();
+		ksu_tp_registered = false;
+	}
+	ksu_sys_enter_tp = NULL;
+	ksu_work_exited_sentinel = NULL;
+}
