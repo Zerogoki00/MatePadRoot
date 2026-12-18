@@ -73,6 +73,7 @@ enum ksu_dispatch_kind {
 	KSU_DISPATCH_PASSTHROUGH = 0,
 	KSU_DISPATCH_PRCTL = 1,
 	KSU_DISPATCH_REBOOT_INSTALL_FD = 2,
+	KSU_DISPATCH_ADB_ROOT = 3,
 };
 
 struct ksu_syscall_work_args {

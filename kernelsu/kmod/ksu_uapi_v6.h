@@ -66,18 +66,16 @@ extern "C" {
 
 /*
  * Feature ID enumeration (KSU_IOCTL_GET_FEATURE / KSU_IOCTL_SET_FEATURE)
- * in accordance with:
- * - libkernelsu.so: Natives_isSuEnabled / setSuEnabled @ 0x62d8..0x6330 -> id=0 (su_compat)
- * - libkernelsu.so: Natives_isKernelUmountEnabled / setKernelUmountEnabled @ 0x6344..0x63a0 -> id=1
- * - libkernelsu.so: Natives_isSelinuxHideEnabled / setSelinuxHideEnabled @ 0x63ac..0x6420 -> id=4
- * - libksud.so: .rodata @ 0x2b517f feature table: "su_compat", "kernel_umount", "sulog", "selinux_hide", "shell_su_adb_only"
+ * Matches KernelSU v3.3.2 uapi/feature.h and ksud's feature_id.rs:
+ * - su_compat=0, kernel_umount=1, sulog=2, adb_root=3,
+ *   selinux_hide=4, shell_su_adb_only=6 (5 is retired)
  */
 #define KSU_FEATURE_SU_COMPAT		0U
 #define KSU_FEATURE_KERNEL_UMOUNT	1U
-#define KSU_FEATURE_ENHANCED_SECURITY	2U
-#define KSU_FEATURE_SULOG		3U
+#define KSU_FEATURE_SULOG		2U
+#define KSU_FEATURE_ADB_ROOT		3U
 #define KSU_FEATURE_SELINUX_HIDE	4U
-#define KSU_FEATURE_SHELL_SU_ADB_ONLY	5U
+#define KSU_FEATURE_SHELL_SU_ADB_ONLY	6U
 
 /*
  * Incident reporting ID (KSU_IOCTL_REPORT_EVENT)

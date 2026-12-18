@@ -37,6 +37,7 @@ u32 ksu_v6_get_matepad_appid_atomic(void);
 bool ksu_v6_is_privileged_uid(u32 uid);
 bool ksu_v6_caller_is_admin(void);
 bool ksu_v6_su_compat_enabled_atomic(void);
+bool ksu_v6_adb_root_enabled_atomic(void);
 
 int ksu_v6_handle_get_app_profile_user(void __user *uarg);
 int ksu_v6_handle_set_app_profile_user(void __user *uarg);
@@ -56,5 +57,7 @@ void ksu_selinux_apply_cred(struct cred *new_cred, u32 caller_uid);
 int ksu_selinux_apply_cred_ctx(struct cred *new_cred, u32 caller_uid,
 			       const char *ctx_override);
 void ksu_selinux_fill_audit_info(struct ksu_hbn_audit_info *out);
+bool ksu_selinux_is_init_cred(const struct cred *cred);
+bool ksu_selinux_is_adbd_cred(const struct cred *cred);
 
 #endif /* _KSU_HBN_INTERNAL_H */

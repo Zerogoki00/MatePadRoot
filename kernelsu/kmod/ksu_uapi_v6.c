@@ -86,8 +86,7 @@ static u32 ksu_v6_profile_count;
 
 static u64 ksu_feature_su_compat = 1ULL;
 static u64 ksu_feature_kernel_umount;
-static u64 ksu_feature_enhanced_sec;
-static u64 ksu_feature_shell_adb_only;
+static u64 ksu_feature_adb_root;
 static u32 ksu_event_flags;
 static bool ksu_services_started;
 static u32 ksu_manager_appid;
@@ -95,6 +94,7 @@ static atomic_t ksu_fast_mgr_uid = ATOMIC_INIT(0);
 static u32 ksu_matepad_appid;
 static atomic_t ksu_fast_matepad_uid = ATOMIC_INIT(0);
 static atomic_t ksu_fast_su_compat = ATOMIC_INIT(1);
+static atomic_t ksu_fast_adb_root = ATOMIC_INIT(0);
 
 void ksu_v6_set_manager_appid(u32 uid)
 {
@@ -176,6 +176,11 @@ u32 ksu_v6_get_matepad_appid_atomic(void)
 bool ksu_v6_su_compat_enabled_atomic(void)
 {
 	return atomic_read(&ksu_fast_su_compat) != 0;
+}
+
+bool ksu_v6_adb_root_enabled_atomic(void)
+{
+	return atomic_read(&ksu_fast_adb_root) != 0;
 }
 
 bool ksu_v6_is_privileged_uid(u32 uid)
@@ -473,18 +478,15 @@ static int ksu_handle_get_feature(void __user *uarg)
 		cmd.value = ksu_feature_kernel_umount;
 		cmd.supported = 1U;
 		break;
-	case KSU_FEATURE_ENHANCED_SECURITY:
-		cmd.value = ksu_feature_enhanced_sec;
-		cmd.supported = 1U;
-		break;
-	case KSU_FEATURE_SHELL_SU_ADB_ONLY:
-		cmd.value = ksu_feature_shell_adb_only;
+	case KSU_FEATURE_ADB_ROOT:
+		cmd.value = ksu_feature_adb_root;
 		cmd.supported = 1U;
 		break;
 	case KSU_FEATURE_SULOG:
 	case KSU_FEATURE_SELINUX_HIDE:
+	case KSU_FEATURE_SHELL_SU_ADB_ONLY:
 	default:
-		/* The kernel turns on HKIP_SELINUX_PROT=y and never provides the ability to hide or tamper with SELinux */
+		/* These features are not implemented on this HKIP/HarmonyOS port. */
 		cmd.value = 0ULL;
 		cmd.supported = 0U;
 		break;
@@ -516,11 +518,10 @@ static int ksu_handle_set_feature(void __user *uarg)
 	case KSU_FEATURE_KERNEL_UMOUNT:
 		ksu_feature_kernel_umount = cmd.value ? 1ULL : 0ULL;
 		break;
-	case KSU_FEATURE_ENHANCED_SECURITY:
-		ksu_feature_enhanced_sec = cmd.value ? 1ULL : 0ULL;
-		break;
-	case KSU_FEATURE_SHELL_SU_ADB_ONLY:
-		ksu_feature_shell_adb_only = cmd.value ? 1ULL : 0ULL;
+	case KSU_FEATURE_ADB_ROOT:
+		ksu_feature_adb_root = cmd.value ? 1ULL : 0ULL;
+		atomic_set(&ksu_fast_adb_root, cmd.value ? 1 : 0);
+		pr_info("kernelsu: adb_root: set to %d\n", cmd.value != 0);
 		break;
 	default:
 		ret = -EOPNOTSUPP;

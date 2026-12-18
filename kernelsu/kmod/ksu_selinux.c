@@ -60,6 +60,8 @@ MODULE_PARM_DESC(selinux_active_domain,
 		 "Canonical context string of selinux_active_sid");
 
 static int ksu_lbs_cred_offset = -1;
+static u32 ksu_init_sid;
+static u32 ksu_adbd_sid;
 static u32 ksu_domain_verified;
 static u32 ksu_grant_count;
 static u32 ksu_domain_switch_count;
@@ -243,6 +245,13 @@ static void ksu_record_audit_locked(u32 uid, u32 pid, u32 from_sid, u32 to_sid,
 int ksu_selinux_convergence_init(void)
 {
 	u32 sid;
+	u32 init_sid = 0U;
+	u32 adbd_sid = 0U;
+
+	if (ksu_resolve_ctx_kernel("u:r:init:s0", &init_sid, NULL) == 0)
+		ksu_init_sid = init_sid;
+	if (ksu_resolve_ctx_kernel("u:r:adbd:s0", &adbd_sid, NULL) == 0)
+		ksu_adbd_sid = adbd_sid;
 
 	mutex_lock(&ksu_audit_lock);
 	memset(ksu_audit_ring, 0, sizeof(ksu_audit_ring));
@@ -392,6 +401,26 @@ int ksu_selinux_apply_cred_ctx(struct cred *new_cred, u32 caller_uid,
 void ksu_selinux_apply_cred(struct cred *new_cred, u32 caller_uid)
 {
 	(void)ksu_selinux_apply_cred_ctx(new_cred, caller_uid, NULL);
+}
+
+bool ksu_selinux_is_init_cred(const struct cred *cred)
+{
+	u32 sid = 0U;
+
+	if (!cred || ksu_init_sid == 0U)
+		return false;
+	security_cred_getsecid(cred, &sid);
+	return sid == ksu_init_sid;
+}
+
+bool ksu_selinux_is_adbd_cred(const struct cred *cred)
+{
+	u32 sid = 0U;
+
+	if (!cred || ksu_adbd_sid == 0U)
+		return false;
+	security_cred_getsecid(cred, &sid);
+	return sid == ksu_adbd_sid;
 }
 
 void ksu_selinux_fill_audit_info(struct ksu_hbn_audit_info *out)

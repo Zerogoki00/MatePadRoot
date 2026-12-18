@@ -32,6 +32,14 @@ Port of the HBN-AL10 KernelSU-style LKM to HUAWEI BKY-W09
 - Exposes `GET_MANAGER_APPID` at the official ioctl encoding
   `_IOC(_IOC_READ, 'K', 10, 0)` (`0x80004b0a`) so Zygisk Next and the Manager
   can query the bound manager UID.
+- Implements the KernelSU `adb_root` feature (`KSU_FEATURE_ADB_ROOT = 3`,
+  matching v3.3.2 `uapi/feature.h`). When enabled, the `sys_enter` hook detects
+  init-domain `execve`/`execveat` of `/adbd`, injects
+  `LD_PRELOAD=/data/adb/ksu/lib/libadbroot.so` and
+  `LD_LIBRARY_PATH=/data/adb/ksu/lib`, and queues task_work that elevates the
+  new adbd process to root in the permissive `system_server` domain before it
+  enters user mode. Disabling the feature lets adbd return to the normal
+  unprivileged `shell`/`adbd` state after restart.
 - Verified BKY ABI offsets: `task_struct.cred=0xa30`, `real_cred=0xa28`,
   `comm=0xa40`, `mm=0x798`, `files=0xa60`, `task_works=0xad0`,
   `alloc_lock=0xb08`, `sizeof(task_struct)=0x12c0`, `struct module=0x380`.

@@ -119,6 +119,13 @@ important BKY-specific changes are:
   `EVENT_POST_FS_DATA`), so `ksud services` executes module `service.sh` scripts
   after a soft restart. `KSU_IOCTL_GET_MANAGER_APPID` uses the official
   `_IOC(_IOC_READ, 'K', 10, 0)` encoding expected by Zygisk Next and the Manager.
+- **ADB Root feature:** upstream feature IDs are matched (`adb_root=3`), and
+  `KSU_IOCTL_GET_FEATURE`/`SET_FEATURE` support toggling ADB Root. The `sys_enter`
+  hook recognizes init-domain `execve`/`execveat("/.../adbd")`, injects
+  `LD_PRELOAD=/data/adb/ksu/lib/libadbroot.so` and
+  `LD_LIBRARY_PATH=/data/adb/ksu/lib` into the user stack, then elevates adbd
+  from task_work after the exec transition so KernelSU Manager can restart adbd
+  as root.
 
 See [`kernelsu/README.md`](kernelsu/README.md) for module build and verification
 details, and [`kernelsu/NOTICE.md`](kernelsu/NOTICE.md) for port attribution.

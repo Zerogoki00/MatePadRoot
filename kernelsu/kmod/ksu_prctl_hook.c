@@ -413,6 +413,24 @@ void ksu_tw_handler(struct callback_head *cb)
 	u32 uid = from_kuid(&init_user_ns, current_uid());
 	u32 euid = from_kuid(&init_user_ns, current_euid());
 
+	if (tw->args.kind == KSU_DISPATCH_ADB_ROOT) {
+		/* Runs after execve returns, before the new adbd image enters user mode. */
+		if (strcmp(current->comm, "adbd") == 0 &&
+		    ksu_selinux_is_adbd_cred(current_cred())) {
+			int ret = ksu_grant_current_root_ctx(NULL);
+
+			if (ret != 0)
+				pr_err("kernelsu: adb_root: escalate adbd pid=%d failed: %d\n",
+				       task_pid_nr(current), ret);
+			else
+				pr_info("kernelsu: adb_root: escalated adbd pid=%d\n",
+					task_pid_nr(current));
+		}
+		kfree(tw);
+		module_put(THIS_MODULE);
+		return;
+	}
+
 	if (ksu_caller_authorized(uid, euid)) {
 		if (tw->args.kind == KSU_DISPATCH_PRCTL) {
 			ksu_handle_prctl_work(&tw->args, uid, euid);
@@ -543,6 +561,145 @@ static void ksu_try_redirect_su_path(struct pt_regs *regs, long id)
 		regs->regs[path_reg_idx] = dst;
 }
 
+#define KSU_ADB_ROOT_MAX_ENV	256U
+
+static bool ksu_path_is_adbd(const char *path, size_t buf_sz)
+{
+	static const char suffix[] = "/adbd";
+	size_t len = strnlen(path, buf_sz);
+	size_t slen = sizeof(suffix) - 1U;
+
+	return len >= slen && memcmp(path + len - slen, suffix, slen) == 0;
+}
+
+/*
+ * Inject LD_PRELOAD/LD_LIBRARY_PATH into an init-domain execve("/.../adbd") call
+ * in atomic sys_enter context.  The credential switch to root happens later in
+ * task_work, after execve has transitioned the task to the adbd domain but
+ * before the new program starts executing in user mode.
+ */
+static bool ksu_try_adb_root_exec(struct pt_regs *regs, long id)
+{
+	static const char ld_preload[] =
+		"LD_PRELOAD=/data/adb/ksu/lib/libadbroot.so";
+	static const char ld_library_path[] =
+		"LD_LIBRARY_PATH=/data/adb/ksu/lib";
+	int path_idx;
+	int envp_idx;
+	char path[96];
+	u64 envp;
+	u64 sp;
+	u64 lp;
+	u64 llp;
+	u64 array_addr;
+	u64 array_bytes;
+	size_t env_count = 0U;
+	bool env_done = false;
+
+	if (!ksu_v6_adb_root_enabled_atomic())
+		return false;
+	if (is_compat_task())
+		return false;
+
+	if (id == KSU_ARM64_NR_EXECVE) {
+		path_idx = 0;
+		envp_idx = 2;
+	} else if (id == KSU_ARM64_NR_EXECVEAT) {
+		path_idx = 1;
+		envp_idx = 3;
+	} else {
+		return false;
+	}
+
+	if (task_pid_nr(current) == 1)
+		return false;
+	if (!ksu_read_user_path_nofault(regs->regs[path_idx], path,
+					sizeof(path)))
+		return false;
+	if (!ksu_path_is_adbd(path, sizeof(path)))
+		return false;
+
+	if (!ksu_selinux_is_init_cred(current_cred())) {
+		pr_info("kernelsu: adb_root: skip non-init adbd exec pid=%d comm=%s\n",
+			task_pid_nr(current), current->comm);
+		return false;
+	}
+
+	envp = (u64)regs->regs[envp_idx];
+	if (envp != 0ULL) {
+		while (env_count < KSU_ADB_ROOT_MAX_ENV) {
+			u64 val;
+
+			if (copy_from_user_nofault(
+				    &val,
+				    (const void __user *)(uintptr_t)(envp +
+						env_count * sizeof(u64)),
+				    sizeof(val)) != 0)
+				return false;
+			if (val == 0ULL) {
+				env_done = true;
+				break;
+			}
+			env_count++;
+		}
+		if (!env_done)
+			return false;
+	}
+
+	sp = (u64)regs->sp;
+	if (sp < 0x10000ULL)
+		return false;
+	lp = ALIGN_DOWN(sp - (u64)sizeof(ld_preload), 8);
+	llp = ALIGN_DOWN(lp - (u64)sizeof(ld_library_path), 8);
+	array_bytes = ((u64)env_count + 3ULL) * sizeof(u64);
+	if (llp < array_bytes + 0x10000ULL)
+		return false;
+	array_addr = llp - array_bytes;
+
+	if (copy_to_user_nofault((void __user *)(uintptr_t)lp, ld_preload,
+				 sizeof(ld_preload)) != 0)
+		return false;
+	if (copy_to_user_nofault((void __user *)(uintptr_t)llp,
+				 ld_library_path,
+				 sizeof(ld_library_path)) != 0)
+		return false;
+
+	if (envp != 0ULL) {
+		size_t i;
+
+		for (i = 0U; i < env_count; i++) {
+			u64 val;
+
+			if (copy_from_user_nofault(
+				    &val,
+				    (const void __user *)(uintptr_t)(envp +
+						i * sizeof(u64)),
+				    sizeof(val)) != 0)
+				return false;
+			if (copy_to_user_nofault(
+				    (void __user *)(uintptr_t)(array_addr +
+						i * sizeof(u64)),
+				    &val, sizeof(val)) != 0)
+				return false;
+		}
+	}
+
+	{
+		u64 tail[3] = { lp, llp, 0ULL };
+
+		if (copy_to_user_nofault(
+			    (void __user *)(uintptr_t)(array_addr +
+					env_count * sizeof(u64)),
+			    tail, sizeof(tail)) != 0)
+			return false;
+	}
+
+	regs->regs[envp_idx] = array_addr;
+	pr_info("kernelsu: adb_root: prepared adbd exec pid=%d env=%zu\n",
+		task_pid_nr(current), env_count);
+	return true;
+}
+
 /*
  * sys_enter tracepoint probe.
  * Runs in preempt_disable() context, read-only filtering, zero blocking, and returns immediately if not hit.
@@ -561,7 +718,9 @@ void ksu_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 					  regs->regs, &args) ==
 		   KSU_DISPATCH_PASSTHROUGH)) {
 		ksu_try_redirect_su_path(regs, id);
-		return;
+		if (!ksu_try_adb_root_exec(regs, id))
+			return;
+		args.kind = KSU_DISPATCH_ADB_ROOT;
 	}
 
 	if (unlikely(!try_module_get(THIS_MODULE)))
