@@ -51,10 +51,48 @@ SELinux-policy imports absent, CFI/BTI symbols and landing pads, and
 
 ## Loading
 
-The intended late-load path is the MatePadRoot DFRoot/init-hook + timer
-`sig_enforce` zero + init-domain `finit_module` chain (payload container must be
-a `vendor_file` at least as large as the stripped module). The loader integration
-is being wired in `app/src/main/jni/` on the `route-a` branch.
+Route A uses the MatePadRoot DFRoot/init-hook + timer `sig_enforce` zero +
+init-domain `finit_module` chain. `app/src/main/jni/exp.c` embeds
+`dist/kernelsu.ko` as `ksu_bky.ko` and DirtyFrag-patches it into
+`/system/etc/NOTICE.txt` (a large unused `system_file`); the timer is patched
+into `/system/bin/ld.mc` and its profile into
+`/system/etc/native_packages_z.xml`. The init hook one-shot marker is
+`/dev/.mp_boot`; it writes `MPMODLOADED` to the trace marker after the module
+loads. `build/verify_ko.py` must pass before embedding.
+
+Clean-boot verification (boot `e8dee228-eefd-4c99-bb20-31723b645b9e`,
+HarmonyOS 4.2.0.196(C10)): after installing the Route A APK and launching
+`com.matepad.root/.MainActivity` on a fresh boot (no matepadroot module), the
+init-domain child loaded `kernelsu` automatically:
+
+- `/proc/modules`: `kernelsu 122880 0 - Live ... (OE)`; `/dev/ksu_hbn`
+  `crw------- root root 10,45`.
+- dmesg: `selinux convergence init (policy_modified=0, lbs_cred=0,
+  verified=1, active_domain=u:r:system_server:s0, sid=1417)`, then
+  `policy_store: Kernel managed copy ready (mode=minimal,
+  types=[821,1407,1459,1399])`, `sys_enter tracepoint hook installed`, and
+  `loaded ok (... uapi=6, prctl_hook=tracepoint, abi_verified=1,
+  selinux_touched=0)`.
+- `getenforce` stays `Enforcing`; `su -c id` gives `uid=0(root)` in
+  `u:r:system_server:s0`; the official KernelSU v3.3.2 Manager shows `LKM`,
+  `Работает [Jailbreak mode]`, version `32767-7`, and full navigation with no
+  root-failure toast.
+
+### Userspace deployment
+
+KernelSU's official Manager is installed separately. Stage its extracted
+`libksud.so` plus `dist/su` and `dist/ksud_wrapper` as
+`/data/local/tmp/ksu_{ksud_real,su,ksud_wrapper}`, then run
+`userspace/setup_bky_userspace.sh` once as root (from the dumpstate root
+shell). The script deploys `/data/adb/{su,ksud}`, `/data/adb/ksu/bin/{ksud,
+ksud.real,su}` and labels `/data/adb` `u:object_r:system_file:s0` (0711) and
+`/data/adb/su` `system_file` (0755). BKY-W09's `appdomain` policy allows
+search on `system_file` but not `system_data_file`, so this label is required
+for the Manager's `untrusted_app` fallback `su` to execute; HBN-AL10's
+`system_data_file` label is not usable here. The labels persist in `/data`
+across reboots. The Manager may overwrite `/data/adb/ksud` with a real binary
+labelled `ksu_file` (unmapped in BKY policy); re-run the script to restore the
+wrapper symlink if desired.
 
 ## Attribution
 
