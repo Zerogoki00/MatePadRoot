@@ -24,6 +24,7 @@
 #include <linux/errno.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
+#include <linux/highmem.h>
 #include <linux/kallsyms.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
@@ -43,6 +44,7 @@
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
 #include <asm/cmpxchg.h>
+#include <asm/ptrace.h>
 #include <asm/thread_info.h>
 
 #include "ksu_hbn_internal.h"
@@ -80,7 +82,14 @@ module_param_named(su_stat_redirect, ksu_su_stat_redirect, bool, 0600);
 struct ksu_tw_req {
 	struct callback_head cb;
 	struct ksu_syscall_work_args args;
+	struct pt_regs *regs;
+	u64 retry_path;
+	u64 retry_sp;
+	u8 retry_path_fault;
+	u8 retry_stack_fault;
 };
+
+#define KSU_EXEC_PATH_MAX	256U
 
 static struct tracepoint *ksu_sys_enter_tp;
 static struct callback_head *ksu_work_exited_sentinel;
@@ -415,6 +424,82 @@ static void ksu_handle_prctl_work(const struct ksu_syscall_work_args *args,
 	}
 }
 
+static void ksu_get_su_target(char *out, size_t out_sz)
+{
+	size_t i;
+	size_t limit;
+
+	if (!out || out_sz == 0U)
+		return;
+	if (out_sz > sizeof(ksu_su_target_path))
+		out_sz = sizeof(ksu_su_target_path);
+	limit = out_sz - 1U;
+	for (i = 0U; i < limit; i++) {
+		char ch = READ_ONCE(ksu_su_target_path[i]);
+
+		out[i] = ch;
+		if (ch == '\0')
+			break;
+	}
+	out[out_sz - 1U] = '\0';
+}
+
+/*
+ * task_work runs with page faults enabled, so these helpers can fault in a
+ * user page that was not yet present/young.  The sys_enter tracepoint itself
+ * runs with preemption disabled and can only use the nofault/GUP fast paths.
+ */
+static bool ksu_fault_in_user_path(u64 user_addr)
+{
+	char ch;
+	size_t i;
+
+	if (user_addr < 0x10000ULL)
+		return false;
+	for (i = 0U; i < KSU_EXEC_PATH_MAX; i++) {
+		if (copy_from_user(&ch,
+				   (const void __user *)(uintptr_t)(user_addr + i),
+				   1U) != 0)
+			return false;
+		if (ch == '\0')
+			return true;
+	}
+	return false;
+}
+
+static bool ksu_fault_in_su_stack(u64 sp)
+{
+	char target[sizeof(ksu_su_target_path)];
+	size_t tlen;
+	u64 dst = 0ULL;
+
+	ksu_get_su_target(target, sizeof(target));
+	tlen = strnlen(target, sizeof(target) - 1U) + 1U;
+	if (tlen <= 1U)
+		return false;
+	if (!ksu_pick_user_stack_slot(sp, tlen, &dst))
+		return false;
+	return copy_to_user((void __user *)(uintptr_t)dst, target, tlen) == 0;
+}
+
+static void ksu_handle_exec_retry(struct ksu_tw_req *tw)
+{
+	bool ok = true;
+
+	if (tw->retry_path_fault && !ksu_fault_in_user_path(tw->retry_path))
+		ok = false;
+	if (ok && tw->retry_stack_fault && !ksu_fault_in_su_stack(tw->retry_sp))
+		ok = false;
+	if (ok) {
+		if (tw->regs && tw->regs->pc >= 4ULL)
+			tw->regs->pc -= 4ULL;
+		else
+			ok = false;
+	}
+	if (!ok && tw->regs)
+		tw->regs->regs[0] = (u64)-EFAULT;
+}
+
 /*
  * task_work can sleep the process context execution body.
  * KCFI signature is strictly aligned with real machines task_work_run: void (*)(struct callback_head *)
@@ -424,6 +509,13 @@ void ksu_tw_handler(struct callback_head *cb)
 	struct ksu_tw_req *tw = container_of(cb, struct ksu_tw_req, cb);
 	u32 uid = from_kuid(&init_user_ns, current_uid());
 	u32 euid = from_kuid(&init_user_ns, current_euid());
+
+	if (tw->args.kind == KSU_DISPATCH_EXEC_RETRY) {
+		ksu_handle_exec_retry(tw);
+		kfree(tw);
+		module_put(THIS_MODULE);
+		return;
+	}
 
 	if (tw->args.kind == KSU_DISPATCH_ADB_ROOT) {
 		/* Runs after execve returns, before the new adbd image enters user mode. */
@@ -477,6 +569,33 @@ static int ksu_queue_current_task_work(struct callback_head *cb)
 	return 0;
 }
 
+static int ksu_queue_exec_retry(struct pt_regs *regs, u64 path,
+				bool path_fault, bool stack_fault)
+{
+	struct ksu_tw_req *tw;
+
+	if (!try_module_get(THIS_MODULE))
+		return -ENOMEM;
+	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+	if (!tw) {
+		module_put(THIS_MODULE);
+		return -ENOMEM;
+	}
+	tw->cb.func = ksu_tw_handler;
+	tw->args.kind = KSU_DISPATCH_EXEC_RETRY;
+	tw->regs = regs;
+	tw->retry_path = path;
+	tw->retry_sp = regs->sp;
+	tw->retry_path_fault = path_fault ? 1U : 0U;
+	tw->retry_stack_fault = stack_fault ? 1U : 0U;
+	if (ksu_queue_current_task_work(&tw->cb) != 0) {
+		kfree(tw);
+		module_put(THIS_MODULE);
+		return -ESRCH;
+	}
+	return 0;
+}
+
 static bool ksu_read_user_path_nofault(u64 user_addr, char *buf, size_t buf_sz)
 {
 	size_t n1;
@@ -511,66 +630,139 @@ static bool ksu_read_user_path_nofault(u64 user_addr, char *buf, size_t buf_sz)
 }
 
 /*
+ * copy_from_user_nofault() fails on a present page whose arm64 access flag is
+ * clear (the page is still "old") and on a not-yet-present page.  Fork marks
+ * every copied PTE old, so a freshly forked shell cannot exec a path that its
+ * parent already resolved: the path page is present but not young.  GUP fast
+ * can pin a present old/COW page without faulting and lets us read it through
+ * the kernel direct map.  A genuinely missing page still needs task_work
+ * retry with page faults enabled.
+ */
+static bool ksu_gup_read_user_path(u64 user_addr, char *buf, size_t buf_sz)
+{
+	size_t done = 0U;
+
+	if (user_addr < 0x10000ULL || buf_sz < 2U)
+		return false;
+	buf[0] = '\0';
+	while (done < buf_sz - 1U) {
+		u64 va = user_addr + done;
+		unsigned long page_addr = va & PAGE_MASK;
+		size_t off = (size_t)(va & ~PAGE_MASK);
+		struct page *page = NULL;
+		size_t chunk;
+		void *kaddr;
+		int pinned;
+
+		pinned = pin_user_pages_fast_only(page_addr, 1, 0, &page);
+		if (pinned != 1 || !page)
+			return false;
+		kaddr = kmap_atomic(page);
+		chunk = PAGE_SIZE - off;
+		if (chunk > buf_sz - 1U - done)
+			chunk = buf_sz - 1U - done;
+		memcpy(buf + done, (char *)kaddr + off, chunk);
+		kunmap_atomic(kaddr);
+		unpin_user_page(page);
+		done += chunk;
+		buf[done] = '\0';
+		if (memchr(buf, '\0', done))
+			return true;
+	}
+	return false;
+}
+
+static bool ksu_gup_write_user(u64 user_addr, const void *src, size_t len)
+{
+	unsigned long page_addr = user_addr & PAGE_MASK;
+	size_t off = (size_t)(user_addr & ~PAGE_MASK);
+	struct page *page = NULL;
+	void *kaddr;
+	int pinned;
+
+	if (user_addr < 0x10000ULL || len == 0U || off + len > PAGE_SIZE)
+		return false;
+	pinned = pin_user_pages_fast_only(page_addr, 1, FOLL_WRITE, &page);
+	if (pinned != 1 || !page)
+		return false;
+	kaddr = kmap_atomic(page);
+	memcpy((char *)kaddr + off, src, len);
+	kunmap_atomic(kaddr);
+	unpin_user_page(page);
+	return true;
+}
+
+/*
  * Atomic context (preempt_disable/RCU read-side) execution for whitelist and manager processes
  * sucompat path redirection; any copy failure will be allowed as it is without side effects.
  */
-static void ksu_try_redirect_su_path(struct pt_regs *regs, long id)
+static int ksu_try_redirect_su_path(struct pt_regs *regs, long id,
+				    u64 *retry_path_out)
 {
 	int path_reg_idx = -1;
+	enum ksu_sucompat_kind kind;
 	u32 uid;
 	u32 euid;
-	char kbuf[128];
+	char kbuf[KSU_EXEC_PATH_MAX];
 	char target_snap[sizeof(ksu_su_target_path)];
 	size_t tlen;
-	size_t i;
 	u64 dst = 0ULL;
 
 	if (unlikely(!ksu_v6_su_compat_enabled_atomic()))
-		return;
+		return KSU_SUCOMPAT_OK;
 
-	if (likely(ksu_classify_sucompat_syscall(is_compat_task() ? 1 : 0, id,
-						 regs->regs,
-						 ksu_su_stat_redirect ? 1 : 0,
-						 &path_reg_idx) ==
-		   KSU_SUCOMPAT_NONE))
-		return;
+	kind = ksu_classify_sucompat_syscall(is_compat_task() ? 1 : 0, id,
+					     regs->regs,
+					     ksu_su_stat_redirect ? 1 : 0,
+					     &path_reg_idx);
+	if (kind == KSU_SUCOMPAT_NONE)
+		return KSU_SUCOMPAT_OK;
 
 	if (unlikely(path_reg_idx < 0 || path_reg_idx >= 6))
-		return;
+		return KSU_SUCOMPAT_OK;
 
 	uid = from_kuid(&init_user_ns, current_uid());
 	euid = from_kuid(&init_user_ns, current_euid());
 	if (!ksu_uid_allowed_atomic(uid) &&
 	    (euid == uid || !ksu_uid_allowed_atomic(euid)))
-		return;
+		return KSU_SUCOMPAT_OK;
 
 	if (!ksu_read_user_path_nofault(regs->regs[path_reg_idx], kbuf,
-					sizeof(kbuf)))
-		return;
+					sizeof(kbuf)) &&
+	    !ksu_gup_read_user_path(regs->regs[path_reg_idx], kbuf,
+				    sizeof(kbuf))) {
+		if (kind == KSU_SUCOMPAT_EXEC) {
+			if (retry_path_out)
+				*retry_path_out = regs->regs[path_reg_idx];
+			return KSU_SUCOMPAT_RETRY_PATH;
+		}
+		return KSU_SUCOMPAT_OK;
+	}
 
 	/* Read the module parameter snapshot byte by byte to prevent race truncation when sysfs concurrently writes su_path */
-	for (i = 0U; i < sizeof(target_snap) - 1U; i++) {
-		char ch = READ_ONCE(ksu_su_target_path[i]);
-
-		target_snap[i] = ch;
-		if (ch == '\0')
-			break;
-	}
-	target_snap[sizeof(target_snap) - 1U] = '\0';
+	ksu_get_su_target(target_snap, sizeof(target_snap));
 
 	if (!ksu_path_should_redirect(kbuf, sizeof(kbuf), target_snap))
-		return;
+		return KSU_SUCOMPAT_OK;
 
 	tlen = strnlen(target_snap, sizeof(target_snap) - 1U) + 1U;
 	if (unlikely(tlen <= 1U || tlen > sizeof(target_snap)))
-		return;
+		return KSU_SUCOMPAT_OK;
 
 	if (!ksu_pick_user_stack_slot(regs->sp, tlen, &dst))
-		return;
+		return KSU_SUCOMPAT_OK;
 
-	if (copy_to_user_nofault((void __user *)(uintptr_t)dst,
-				 target_snap, tlen) == 0)
+	if (ksu_gup_write_user(dst, target_snap, tlen)) {
 		regs->regs[path_reg_idx] = dst;
+		return KSU_SUCOMPAT_REDIRECTED;
+	}
+
+	if (kind == KSU_SUCOMPAT_EXEC) {
+		if (retry_path_out)
+			*retry_path_out = regs->regs[path_reg_idx];
+		return KSU_SUCOMPAT_RETRY_STACK;
+	}
+	return KSU_SUCOMPAT_OK;
 }
 
 #define KSU_ADB_ROOT_MAX_ENV	256U
@@ -729,7 +921,22 @@ void ksu_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 	if (likely(ksu_classify_sys_enter(is_compat_task() ? 1 : 0, id,
 					  regs->regs, &args) ==
 		   KSU_DISPATCH_PASSTHROUGH)) {
-		ksu_try_redirect_su_path(regs, id);
+		u64 retry_path = 0ULL;
+		int sucompat_rc;
+
+		sucompat_rc = ksu_try_redirect_su_path(regs, id, &retry_path);
+		if (sucompat_rc == KSU_SUCOMPAT_RETRY_PATH ||
+		    sucompat_rc == KSU_SUCOMPAT_RETRY_STACK) {
+			bool path_fault = sucompat_rc == KSU_SUCOMPAT_RETRY_PATH;
+			bool stack_fault = path_fault ||
+					   sucompat_rc == KSU_SUCOMPAT_RETRY_STACK;
+
+			if (ksu_queue_exec_retry(regs, retry_path, path_fault,
+						 stack_fault) == 0) {
+				regs->syscallno = NO_SYSCALL;
+				return;
+			}
+		}
 		if (!ksu_try_adb_root_exec(regs, id))
 			return;
 		args.kind = KSU_DISPATCH_ADB_ROOT;

@@ -74,6 +74,14 @@ enum ksu_dispatch_kind {
 	KSU_DISPATCH_PRCTL = 1,
 	KSU_DISPATCH_REBOOT_INSTALL_FD = 2,
 	KSU_DISPATCH_ADB_ROOT = 3,
+	KSU_DISPATCH_EXEC_RETRY = 4,
+};
+
+enum ksu_sucompat_result {
+	KSU_SUCOMPAT_OK = 0,
+	KSU_SUCOMPAT_REDIRECTED = 1,
+	KSU_SUCOMPAT_RETRY_PATH = 2,
+	KSU_SUCOMPAT_RETRY_STACK = 3,
 };
 
 struct ksu_syscall_work_args {

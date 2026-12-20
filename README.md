@@ -110,6 +110,12 @@ important BKY-specific changes are:
   `/data/adb/su` use the `system_file` label because BKY's app-domain policy does
   not allow the Manager's fallback `su` path to traverse the usual
   `system_data_file` label.
+- **sucompat for freshly forked shells:** `su` is not physically present in
+  `/system/bin` or `/product/bin`; the module redirects those standard exec and
+  stat paths to `/data/adb/su`. The redirect uses a GUP fast-path read for
+  pages that `fork()` marks old and a task_work replay when the path page is not
+  present yet, so `adb shell "id; su"` no longer fails with
+  `/product/bin/su: No such file or directory` from a forked shell child.
 - **Soft-restart process handling:** `KSU_IOCTL_SET_INIT_PGRP` returns
   `-EOPNOTSUPP`, causing `ksud` to use `setpgid()` instead. This keeps the soft
   restart daemon in its own process group so it survives the userspace stop/start

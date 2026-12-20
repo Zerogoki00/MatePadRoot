@@ -32,6 +32,13 @@ Port of the HBN-AL10 KernelSU-style LKM to HUAWEI BKY-W09
 - Exposes `GET_MANAGER_APPID` at the official ioctl encoding
   `_IOC(_IOC_READ, 'K', 10, 0)` (`0x80004b0a`) so Zygisk Next and the Manager
   can query the bound manager UID.
+- **sucompat path redirection:** standard `su` paths are redirected in the
+  `sys_enter` hook.  The user path is read with `copy_from_user_nofault`, with a
+  GUP fast-path fallback for present pages whose arm64 access flag was cleared
+  by `fork()`.  If the path page is not present yet, a task_work callback faults
+  it in (together with the destination stack slot), rewinds the syscall
+  instruction, and lets the tracepoint replay the syscall.  This keeps `su`
+  working from freshly forked shell children such as `adb shell "id; su"`.
 - Implements the KernelSU `adb_root` feature (`KSU_FEATURE_ADB_ROOT = 3`,
   matching v3.3.2 `uapi/feature.h`). When enabled, the `sys_enter` hook detects
   init-domain `execve`/`execveat` of `/adbd`, injects
@@ -57,7 +64,7 @@ Prerequisites:
 - Host tools: Python 3, make, libssl (`libcrypto.so.3` on OpenSSL 4 hosts).
 
 ```sh
-export ORIG_KDIR=/tmp/bky_src_full/Code_Opensource/kernel
+export ORIG_KDIR=/run/media/ayanami/MovingStorage/MatePad_research/bky_src_full/Code_Opensource/kernel
 export KBUILD="$HOME/huawei-bky/bky_kbuild"
 ./build/prepare_kbuild.sh
 ./build/build_kmod.sh
